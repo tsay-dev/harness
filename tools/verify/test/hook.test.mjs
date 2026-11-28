@@ -72,7 +72,8 @@ function runGate(root, payload, { args = [], tools = null, fail = "" } = {}) {
 	delete env.HARNESS_TOOLS_DIR;
 	delete env.STUB_LOG;
 	if (tools) Object.assign(env, { HARNESS_TOOLS_DIR: tools, STUB_LOG: join(tools, "calls.jsonl") });
-	return spawnSync("node", [GATE, "--hook", ...args], {
+	//  検査の起動の順序を確かめるテストが多いので、既定では 1 つずつ実行する（同時に動かすときは、テストが --jobs を渡す）
+	return spawnSync("node", [GATE, "--hook", ...(args.includes("--jobs") ? [] : ["--jobs", "1"]), ...args], {
 		input: typeof payload === "string" ? payload : JSON.stringify(payload),
 		encoding: "utf8",
 		env,
@@ -853,4 +854,44 @@ test("verify --hook: 反例を置く場所にすでにファイルがあれば�
 	assert.equal(r.status, 2, r.stdout);
 	assert.match(r.stderr, /反例を置く場所に、すでにファイルがある: src\/usecase\/__layers\.ts/);
 	assert.equal(readFileSync(join(root, "src/usecase/__layers.ts"), "utf8"), "ok\n");
+});
+
+//  ---- 読むだけの検査の同時実行（ADR-0085） -------------------------------------------
+
+test("verify --hook: 読むだけの検査を同時に動かしても、失敗の一覧と表示は、呼んだ順のまま（先に呼んだ検査が後で終わっても）", (t) => {
+	const tools = makeTools(t);
+	//  先に呼ばれる検査ほど遅く終わるようにする
+	const slow = (ms) => STUB.replace("if ((process.env.STUB_FAIL", `await new Promise((r) => setTimeout(r, ${ms}));\nif ((process.env.STUB_FAIL`);
+	for (const [n, ms] of [["lint-config", 400], ["lint-spec", 300], ["lint-refs", 200], ["lint-entry", 100]]) writeFileSync(join(tools, n, `${n}.mjs`), slow(ms));
+	const root = makeRoot(t, { commands: cmds({ test: "echo t >> ran.txt" }) }, { gitInit: false });
+	const fail = "lint-config,lint-spec,lint-refs,lint-entry,lint-comments";
+	const seq = runGate(root, stop(root), { tools, fail, args: ["--jobs", "1"] });
+	const seqFailures = last(root).failures;
+	const par = runGate(root, stop(root), { tools, fail, args: ["--jobs", "8"] });
+	assert.deepEqual(last(root).failures, seqFailures);
+	assert.deepEqual(seqFailures.slice(0, 5), ["lint config", "lint spec", "lint refs", "entry", "comments"]);
+	assert.equal(par.status, seq.status);
+	//  2 回目なので、ラウンドの数だけが違う
+	const sameRound = (text) => text.replace(/round \d+\//g, "round n/");
+	assert.equal(sameRound(par.stderr), sameRound(seq.stderr));
+	assert.equal(sameRound(par.stdout), sameRound(seq.stdout));
+});
+
+test("verify --hook: 利用プロジェクトのコマンドは、先に始めた読むだけの検査が全部終わってから実行する", (t) => {
+	const tools = makeTools(t);
+	//  読むだけの検査が終わるときに、テストのコマンドがもう走っていたかを記録する
+	const probe = STUB + `import { existsSync, appendFileSync as a } from "node:fs";\nawait new Promise((r) => setTimeout(r, 300));\na(process.env.STUB_LOG + ".order", (existsSync("ran.txt") ? "after" : "before") + "\\n");\n`;
+	for (const n of ["lint-spec", "lint-refs", "lint-comments"]) writeFileSync(join(tools, n, `${n}.mjs`), probe);
+	const root = makeRoot(t, { commands: cmds({ test: "echo t >> ran.txt" }) }, { gitInit: false });
+	const r = spawnSync("node", [GATE, "--hook", "--jobs", "8"], { input: JSON.stringify(stop(root)), encoding: "utf8", cwd: root, env: { ...process.env, CLAUDE_PROJECT_DIR: root, HARNESS_TOOLS_DIR: tools, STUB_LOG: join(tools, "calls.jsonl"), STUB_FAIL: "" } });
+	assert.equal(r.status, 0, r.stdout + r.stderr);
+	assert.equal(readFileSync(join(tools, "calls.jsonl.order"), "utf8"), "before\n".repeat(3));
+	assert.equal(readFileSync(join(root, "ran.txt"), "utf8"), "t\n");
+});
+
+test("verify: --jobs は 1 以上の整数", (t) => {
+	const root = makeRoot(t, { commands: cmds() }, { gitInit: false });
+	const r = spawnSync("node", [GATE, "--root", root, "--jobs", "0"], { encoding: "utf8" });
+	assert.equal(r.status, 2);
+	assert.match(r.stderr, /--jobs は 1 以上の整数/);
 });

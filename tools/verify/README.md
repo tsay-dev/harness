@@ -34,6 +34,7 @@ hook の設定例（`.claude/settings.local.json`）、拒否ログ、hook を�
 - level で実行しなかった検査は、`[verify] skip: …（--level lint では実行しない）` と表示する。黙って省かない。
 - level が `full` でないときは、通過しても「すべて通過」とは出さず、`[verify] 完了の判定ではない（level lint。テストもシナリオテストも実行していない）: 実行した N 検査はすべて通過（…）` と出す（Stop フックでは「終端ゲート通過（完了の判定ではない（level …）。…）」）。終了コードは 0 のまま。
 - 全失敗を一度に報告するため、1〜4 は（level が実行するものを）全部実行する。型検査を通らないコードのテストはノイズなので、5 は最初の失敗で止める。
+- 読むだけの同梱の検査（lint config・lint spec・lint refs・lint entry・lint comments と、一覧を渡さない lint entries）は、同時に動かす（`--jobs`。既定は CPU の数）。monorepo では、unit をまたいで同時に動く。結果は呼んだ順に並べるので、表示・失敗の一覧・終了コードは、1 つずつ実行したとき（`--jobs 1`）と同じになる。利用プロジェクトのコマンドと、その結果を読む検査（`commands.list_entries` → lint entries、run cases、`commands.typecheck` 以降、`rules` の反例）は、それまでに始めた検査が全部終わってから、1 つずつ実行する（ADR-0085）。同時に動かすと 1 つあたりの時間は延びるので、`--timeout` を極端に短くしているなら `--jobs` を下げる。
 - `--timeout` を超えた検査は `timeout:<検査>` という失敗になる。超えたコマンドは、シェルの子として動くテストランナーごと（プロセスグループごと）止める。`--timeout 0` は制限なし。
 - `commands.extra` の形が誤っているときは、extra から先（`system` も）を実行しない。
 - 設定（`harness.config.json`）が無ければ失敗（紐づきの検査は省略できない。ADR-0056）。JSON として読めなければ `config` の失敗。
@@ -63,7 +64,7 @@ hook の設定例（`.claude/settings.local.json`）、拒否ログ、hook を�
 ## 1 回の実行（CI・手元）
 
 ```bash
-node .harness/bin/harness.mjs verify [--level lint|fast|full] [--unit <名前>]... [--root <プロジェクトのルート>] [--timeout 300] [--tail 15] [--verbose]
+node .harness/bin/harness.mjs verify [--level lint|fast|full] [--unit <名前>]... [--root <プロジェクトのルート>] [--timeout 300] [--jobs <数>] [--tail 15] [--verbose]
 ```
 
 Stop フックと同じ検査を、標準入力もラウンドの記録も使わずに 1 回実行する。状態もログも残さない。終了コードは、すべて通過で 0、失敗があれば 1、使い方の誤りで 2。
@@ -120,6 +121,7 @@ CI では、再利用ワークフロー `.github/workflows/verify.yml` が `harn
 | `--config <path>` | trace 設定（既定: プロジェクト直下の `harness.config.json`） |
 | `--log <path>` | 拒否ログ（既定 `.harness-gate/log.jsonl`）。同じディレクトリに `state.json` を保持 |
 | `--max-rounds <n>` | 人間へ解除するまでのセッションごとの連続阻止回数（既定 `2`） |
+| `--jobs <数>` | 読むだけの同梱の検査を同時に動かす数（既定は CPU の数。`1` で 1 つずつ実行する。結果は変わらない） |
 | `--timeout <sec>` | ステップごとのタイムアウト（既定 `300`）。設定の hook 自身の `timeout` は予想合計より大きくする |
 | `--tail <n>` | モデルへ返す各失敗ステップの出力行数（既定 `15`） |
 | `--force` | 最終成功時からツリーが未変更でも再実行 |

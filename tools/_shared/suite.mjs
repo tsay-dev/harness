@@ -27,6 +27,10 @@
 //                                      check のコマンドをもう一度実行し、落ちることと、出力に反例の場所が出ることを確かめる（ADR-0083）。
 //                                      check のコマンドが通っていないとき、level が届かないときは、実行せずに skip として表示する
 //  1〜4 は全部実行して失敗を集める。5〜6 は、最初の失敗で止める（型が通らないのにテストを回しても意味がない）。
+//  読むだけの同梱の検査（lint config・lint spec・lint refs・lint entry・lint comments と、一覧を渡さない lint entries）は、
+//  同時に動かす（--jobs。既定は CPU の数）。結果は呼んだ順に並べるので、表示・失敗の一覧・終了コードは、1 つずつ実行したときと同じ。
+//  利用プロジェクトのコマンドと、その結果を読む検査（list_entries → lint entries、run cases、typecheck 以降、rules の反例）は、
+//  それまでに始めた検査が全部終わってから、1 つずつ実行する（ADR-0085）。
 //  level で実行しなかった検査は、skip として理由と一緒に返す（黙って省かない）。
 //
 //  monorepo（設定の git.units = { 単位名: ディレクトリ }）:
@@ -40,7 +44,7 @@
 
 import { spawn } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { commandFile } from "./command-file.mjs";
 import { CONFIG_FILE, renamedConfigHint } from "./config.mjs";
@@ -139,10 +143,9 @@ const outsideOf = (root, p) => {
 
 //  ---- 検査の実行 ------------------------------------------------------------
 
-//  実行中のコマンド（プロセスグループの先頭）。止められたら、これを止めてから自分も止まる
-let current = null;
-//  実行中のコマンドを打ち切る関数（コマンド自身が終わっているのに、孫が出力の口を握って戻らないときに使う）
-let currentAbort = null;
+//  実行中のコマンド（プロセスグループの先頭）と、その打ち切りの関数（コマンド自身が終わっているのに、孫が出力の口を握って戻らないときに使う）。
+//  読むだけの同梱の検査は同時に複数動くので、全部を覚えておく。止められたら、これを全部止めてから自分も止まる
+const running = new Map(); //  child -> abort
 const killTree = (child) => {
 	try {
 		if (posix && child.pid) process.kill(-child.pid, "SIGKILL");
@@ -157,9 +160,11 @@ const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
 let stopBy = null;
 const onStop = (sig) => {
 	stopBy ??= sig;
-	if (current) {
-		killTree(current);
-		currentAbort?.();
+	if (running.size) {
+		for (const [child, abort] of [...running]) {
+			killTree(child);
+			abort();
+		}
 	} else stopSelf();
 };
 //  検査の途中で作った一時フォルダと、プロジェクトの中に一時的に置いた反例。止められたときは finally に戻らないので、ここから消す
@@ -183,7 +188,6 @@ function runStep(name, cmd, cwd, timeoutSec) {
 		let output = "";
 		let timedOut = false;
 		const child = spawn(cmd, { cwd, shell: true, stdio: ["ignore", "pipe", "pipe"], detached: posix });
-		current = child;
 		const keep = (chunk) => {
 			output += chunk;
 			if (output.length > MAX_OUTPUT * 2) output = output.slice(-MAX_OUTPUT);
@@ -206,9 +210,11 @@ function runStep(name, cmd, cwd, timeoutSec) {
 			if (finished) return;
 			finished = true;
 			clearTimeout(timer);
-			current = null;
-			currentAbort = null;
-			if (stopBy) return stopSelf(); //  止められた。続きを実行しない
+			running.delete(child);
+			if (stopBy) {
+				if (running.size === 0) stopSelf(); //  止められた。続きを実行しない（同時に動いているものが全部終わってから）
+				return;
+			}
 			if (spawnError) output += `\n${spawnError.message}`;
 			done({ name: timedOut ? `timeout:${name}` : name, ok: !timedOut && !spawnError && code === 0, code, signal, timedOut, output });
 		};
@@ -225,12 +231,32 @@ function runStep(name, cmd, cwd, timeoutSec) {
 			child.stderr.destroy();
 			finish(exited.code, exited.signal);
 		};
-		currentAbort = abort;
+		running.set(child, abort);
 		child.on("exit", (code, signal) => {
 			exited = { code, signal };
 			if (timedOut || stopBy) abort();
 		});
 	});
+}
+
+//  同時に動かす数を limit までに抑えて実行する関数を作る。止められた後は、待っている検査を始めない
+//  （止められた検査は結果を返さないので、次を始める処理に進まない）
+function poolOf(limit) {
+	let active = 0;
+	const waiting = [];
+	return (start) =>
+		new Promise((done) => {
+			const go = () => {
+				active++;
+				start().then((r) => {
+					active--;
+					waiting.shift()?.();
+					done(r);
+				});
+			};
+			if (active < limit) go();
+			else waiting.push(go);
+		});
 }
 
 //  実行せずに失敗にする項目（設定の誤り・欠落）
@@ -243,7 +269,7 @@ export const tailLines = (text, n) => {
 
 //  検査を実行する。
 //    root: プロジェクトのルート / configPath: ルートの設定 / loaded: readConfig(configPath) の結果
-//    opts: { docs, timeout, level, only: [unit の名前], ignoreLegacyLayout: 旧レイアウトが残っていても続ける（lint spec へ渡す。移行中だけ） }
+//    opts: { docs, timeout, level, jobs: 読むだけの検査を同時に動かす数（省略すると CPU の数）, only: [unit の名前], ignoreLegacyLayout: 旧レイアウトが残っていても続ける（lint spec へ渡す。移行中だけ） }
 //  戻り: { failures, skipped, notes, ran, outputs }
 export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 	const q = (p) => `"${p.replace(/"/g, '\\"')}"`;
@@ -255,23 +281,40 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 	//  実行した検査の出力（通ったものも）。verify --verbose が、警告などを CI のログに出すのに使う
 	const outputs = [];
 	let ran = 0;
-	const run = async (name, cmd, cwd = root) => {
-		ran++;
-		const r = await runStep(name, cmd, cwd, opts.timeout);
+	//  読むだけの同梱の検査（readOnly）は待たずに始め、opts.jobs（既定は CPU の数）まで同時に動かす。結果は、呼んだ順に failures と outputs へ入れる
+	//  （表示と終了コードを、1 つずつ実行したときと同じにする）。利用プロジェクトのコマンドは、それまでに始めた検査が
+	//  全部終わってから 1 つずつ実行する（コマンドが書き換えたファイルを、後の検査が読む順序を変えない）
+	const pooled = poolOf(Number.isInteger(opts.jobs) && opts.jobs > 0 ? opts.jobs : Math.max(1, availableParallelism()));
+	const queue = []; //  呼んだ順の、結果を入れる関数の Promise
+	const settle = async () => {
+		while (queue.length) (await queue.shift())();
+	};
+	const record = (r) => {
 		outputs.push({ name: r.name, ok: r.ok, output: r.output });
 		if (!r.ok) failures.push(r);
+	};
+	const run = async (name, cmd, cwd = root, readOnly = false) => {
+		ran++;
+		if (readOnly) {
+			queue.push(pooled(() => runStep(name, cmd, cwd, opts.timeout)).then((r) => () => record(r)));
+			return;
+		}
+		await settle();
+		const r = await runStep(name, cmd, cwd, opts.timeout);
+		record(r);
 		return r.ok;
 	};
 	const fail = (name, output) => {
 		ran++;
-		failures.push(configFailure(name, output));
+		const f = configFailure(name, output);
+		queue.push(Promise.resolve(() => failures.push(f)));
 	};
 	const skip = (name, why) => {
 		skipped.push(name);
 		notes.push(`[verify] skip: ${why}`);
 	};
 	const tool = (command) => q(commandFile(toolsDir, command.split(" ")));
-	const specLint = (label, docsDir) => run(`lint spec${label}`, `node ${tool("lint spec")} --docs ${q(docsDir)}${opts.ignoreLegacyLayout ? " --ignore-legacy-layout" : ""}`);
+	const specLint = (label, docsDir) => run(`lint spec${label}`, `node ${tool("lint spec")} --docs ${q(docsDir)}${opts.ignoreLegacyLayout ? " --ignore-legacy-layout" : ""}`, root, true);
 
 	const { cfg } = loaded;
 	if (loaded.missing) {
@@ -281,16 +324,18 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 			"lint refs",
 			`${CONFIG_FILE} が無い。紐づきの検査は省略できない（ADR-0056）。templates/develop/${CONFIG_FILE} から置き、対象が無い範囲は { "none": "<理由>" } と宣言する${renamedConfigHint(configPath)}`,
 		);
+		await settle();
 		return { failures, skipped, notes, ran, outputs };
 	}
 	if (loaded.error) {
 		await specLint("", resolve(root, opts.docs));
 		fail("config", `${loaded.error}。${CONFIG_FILE} を直す（検査の範囲とコマンドを読めないので、紐づきの検査と commands を実行できない）`);
+		await settle();
 		return { failures, skipped, notes, ran, outputs };
 	}
 
 	//  1. 設定の形（unit の設定も lint config が読む）
-	await run("lint config", `node ${tool("lint config")} --config ${q(configPath)}`);
+	run("lint config", `node ${tool("lint config")} --config ${q(configPath)}`, root, true);
 
 	//  2〜4 を 1 組の docs / 設定に対して実行する（失敗を集める）
 	const checkDocs = async (label, unitRoot, docsDir, cfgPath, unitCfg) => {
@@ -302,14 +347,14 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 			return;
 		}
 		await specLint(label, docsDir);
-		await run(`lint refs${label}`, `node ${tool("lint refs")} --root ${q(unitRoot)} --config ${q(cfgPath)}`);
-		await run(`entry${label}`, `node ${tool("lint entry")} --root ${q(unitRoot)} --config ${q(cfgPath)}`);
-		await run(`comments${label}`, `node ${tool("lint comments")} --root ${q(unitRoot)} --config ${q(cfgPath)}`);
+		run(`lint refs${label}`, `node ${tool("lint refs")} --root ${q(unitRoot)} --config ${q(cfgPath)}`, root, true);
+		run(`entry${label}`, `node ${tool("lint entry")} --root ${q(unitRoot)} --config ${q(cfgPath)}`, root, true);
+		run(`comments${label}`, `node ${tool("lint comments")} --root ${q(unitRoot)} --config ${q(cfgPath)}`, root, true);
 		//  入口の一覧と契約の突き合わせ。一覧を出すコマンドは利用プロジェクトのものなので、level fast 以上でだけ実行する。
 		//  コマンドでない宣言（未宣言・none・形の誤り）は、lint entries が読むだけで判定できるので、level によらず渡す
 		const entriesCheck = `node ${tool("lint entries")} --root ${q(unitRoot)} --config ${q(cfgPath)}`;
 		const listCmd = isMap(unitCfg.commands) ? unitCfg.commands.list_entries : undefined;
-		if (typeof listCmd !== "string" || !listCmd.trim()) await run(`entries${label}`, entriesCheck);
+		if (typeof listCmd !== "string" || !listCmd.trim()) run(`entries${label}`, entriesCheck, root, true);
 		else if (level < 1) skip(`entries${label}`, `entries${label}（--level lint では、入口の一覧を出すコマンド commands.list_entries を実行しない）`);
 		else {
 			//  一覧は標準出力だけを受け取る（標準エラーは、失敗したときの表示に残す）。置き場はプロジェクトの外（ツリーを変えない）
@@ -415,6 +460,7 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 						break;
 					}
 					ran++;
+					await settle();
 					const res = await runStep(`rules:${check}${label}`, decl.cmd, cwd, opts.timeout);
 					const text = res.output.replace(/\\/g, "/");
 					for (const r of batch) {
@@ -441,6 +487,7 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 					}
 				}
 			}
+			await settle();
 			for (const r of pending) {
 				const v = verdict.get(r);
 				if (!v) continue;
@@ -457,6 +504,7 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 		if (only.length) fail("config", `--unit は、設定に git.units を宣言したプロジェクトでだけ使える（指定: ${only.join(", ")}）`);
 		await checkDocs("", root, resolve(root, opts.docs), configPath, cfg);
 		await runCommands("", root, cfg, configPath);
+		await settle();
 		return { failures, skipped, notes, ran, outputs };
 	}
 
@@ -494,5 +542,6 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 		if (only.length) notes.push("[verify] --unit を指定したので、ルートの commands は実行しない");
 		else await runCommands("", root, cfg, configPath);
 	}
+	await settle();
 	return { failures, skipped, notes, ran, outputs };
 }

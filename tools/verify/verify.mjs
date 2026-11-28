@@ -17,6 +17,7 @@
 //                   full = fast + commands.system（シナリオテスト）
 //      --unit     monorepo で、検査する unit の名前（複数可。省略すると全 unit）
 //      --timeout  検査 1 つあたりの秒数
+//      --jobs     読むだけの同梱の検査を同時に動かす数（既定は CPU の数。1 にすると 1 つずつ実行する。結果は変わらない）
 //      --tail     失敗した検査の出力のうち、表示する末尾の行数
 //      --verbose  実行した検査の出力を、通ったものも含めて全部表示する（警告や違反の一覧を CI のログに残す）
 //      --timeout 0 は制限なし。--config の相対パスは、実行したディレクトリから探す
@@ -60,10 +61,10 @@ import { LEVELS, readConfig, runSuite, suiteCommandFiles, tailLines, unitsOf } f
 import { exitWith, readStdin } from "../_shared/stdio.mjs";
 
 const USAGE =
-	"usage: harness verify [--level lint|fast|full] [--unit <名前>]... [--root .] [--docs docs] [--config harness.config.json] [--timeout 300] [--tail 15] [--verbose] [--ignore-legacy-layout]\n" +
+	"usage: harness verify [--level lint|fast|full] [--unit <名前>]... [--root .] [--docs docs] [--config harness.config.json] [--timeout 300] [--jobs <数>] [--tail 15] [--verbose] [--ignore-legacy-layout]\n" +
 	"       harness verify --hook [Stop フックとして動かすときの引数...]";
 const HOOK_USAGE =
-	"usage: harness verify --hook [--level lint|fast|full] [--unit <名前>]... [--docs docs] [--config harness.config.json] [--log <path>] [--max-rounds 2] [--timeout 300] [--tail 15] [--force]";
+	"usage: harness verify --hook [--level lint|fast|full] [--unit <名前>]... [--docs docs] [--config harness.config.json] [--log <path>] [--max-rounds 2] [--timeout 300] [--jobs <数>] [--tail 15] [--force]";
 
 //  同梱ツールの置き場（このファイルの 2 つ上）。HARNESS_TOOLS_DIR で差し替える（テスト用）
 const toolsDirOf = () => (process.env.HARNESS_TOOLS_DIR ? resolve(process.env.HARNESS_TOOLS_DIR) : join(dirname(fileURLToPath(import.meta.url)), ".."));
@@ -103,6 +104,7 @@ function parseArgs(argv) {
 		else if (a === "--level") opts.level = value();
 		else if (a === "--unit") opts.only.push(value());
 		else if (a === "--timeout") opts.timeout = Number(value());
+		else if (a === "--jobs") opts.jobs = Number(value());
 		else if (a === "--tail") opts.tail = Number(value());
 		else if (a === "--ignore-legacy-layout") opts.ignoreLegacyLayout = true;
 		else if (a === "--verbose") opts.verbose = true;
@@ -110,6 +112,7 @@ function parseArgs(argv) {
 	}
 	if (!LEVELS.includes(opts.level)) usage(`--level は ${LEVELS.join(" / ")}`);
 	for (const k of ["timeout", "tail"]) if (!Number.isInteger(opts[k]) || opts[k] < 0) usage(`--${k} は 0 以上の整数`);
+	if (opts.jobs !== undefined && (!Number.isInteger(opts.jobs) || opts.jobs < 1)) usage("--jobs は 1 以上の整数");
 	return opts;
 }
 
@@ -153,6 +156,7 @@ function parseHookArgs(argv) {
 		else if (a === "--log") opts.log = argv[++i];
 		else if (a === "--max-rounds") opts.maxRounds = Number(argv[++i]);
 		else if (a === "--timeout") opts.timeout = Number(argv[++i]);
+		else if (a === "--jobs") opts.jobs = Number(argv[++i]);
 		else if (a === "--tail") opts.tail = Number(argv[++i]);
 		else if (a === "--force") opts.force = true;
 		else if (a === "--level") opts.level = argv[++i];
@@ -169,6 +173,7 @@ function parseHookArgs(argv) {
 		if (!Number.isInteger(opts[k]) || opts[k] < 0) {
 			exitWith(2, `verify: --${k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase())} は 0 以上の整数\n${HOOK_USAGE}`);
 		}
+	if (opts.jobs !== undefined && (!Number.isInteger(opts.jobs) || opts.jobs < 1)) exitWith(2, `verify: --jobs は 1 以上の整数\n${HOOK_USAGE}`);
 	return opts;
 }
 

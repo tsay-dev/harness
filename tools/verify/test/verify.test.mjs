@@ -50,7 +50,8 @@ function makeRoot(cfg) {
 function run(root, args, { tools, fail = "", input = "" } = {}) {
 	const env = { ...process.env, HARNESS_TOOLS_DIR: tools, STUB_FAIL: fail };
 	delete env.CLAUDE_PROJECT_DIR;
-	return spawnSync(process.execPath, [VERIFY, ...args], { encoding: "utf8", input, cwd: root, env });
+	//  検査の起動の順序を確かめるので、既定では 1 つずつ実行する
+	return spawnSync(process.execPath, [VERIFY, ...(args.includes("--jobs") ? [] : ["--jobs", "1"]), ...args], { encoding: "utf8", input, cwd: root, env });
 }
 
 test("verify: すべて通れば 0。標準入力を読まず、状態もログも残さない", () => {

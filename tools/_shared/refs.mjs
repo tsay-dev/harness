@@ -15,7 +15,7 @@
 //  検査の番号の表と義務表は tools/lint-refs/README.md が正本。
 
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { builtinModules } from "node:module";
 import { importsOf, isJsFile } from "./js-imports.mjs";
 import { parseFrontmatter } from "./frontmatter.mjs";
@@ -51,7 +51,17 @@ export const configError = (msg) => {
 
 //  ---- ファイル入出力 -----------------------------------------------------------
 
-export const read = (p) => readFileSync(p, "utf8");
+//  1 回の実行の中で同じファイルを読み直さない（lint refs が始めに有効にする。書き込むコマンド next-id は使わない）
+let readCache = null;
+export const useReadCache = () => {
+	readCache = new Map();
+};
+export const read = (p) => {
+	if (!readCache) return readFileSync(p, "utf8");
+	let t = readCache.get(p);
+	if (t === undefined) readCache.set(p, (t = readFileSync(p, "utf8")));
+	return t;
+};
 
 //  frontmatter は tools/_shared/frontmatter.mjs が唯一の読み方（lint spec / guard と同じ。曖昧な書き方は lint spec が違反にする）
 export const frontmatter = (path) => parseFrontmatter(read(path)).data;
@@ -69,21 +79,33 @@ export function listFiles(dir, pred) {
 //  exts が null なら拡張子で絞らない。node_modules と .git の中は見ない（ドットで始まるディレクトリは見る。
 //  隠した置き場の単位が走査から漏れて紐づき無しのまま通らないように）。壊れたシンボリックリンクと、
 //  ディレクトリを指すシンボリックリンク（循環しうる）は辿らない
-export function walk(dir, exts, top = true) {
-	const out = [];
+export function walk(dir, exts) {
 	let st;
 	try {
-		st = top ? statSync(dir) : lstatSync(dir);
-		if (st.isSymbolicLink()) st = statSync(dir);
-		if (!top && st.isDirectory() && lstatSync(dir).isSymbolicLink()) return out;
+		st = statSync(dir);
 	} catch {
-		return out;
+		return [];
 	}
-	if (!st.isDirectory()) return !exts || exts.some((e) => dir.endsWith(e)) ? [dir] : [];
-	for (const d of readdirSync(dir)) {
-		if (d === "node_modules" || d === ".git") continue;
-		out.push(...walk(join(dir, d), exts, false));
-	}
+	const take = (p) => !exts || exts.some((e) => p.endsWith(e));
+	if (!st.isDirectory()) return take(dir) ? [dir] : [];
+	const out = [];
+	const rec = (d) => {
+		for (const e of readdirSync(d, { withFileTypes: true })) {
+			if (e.name === "node_modules" || e.name === ".git") continue;
+			const p = join(d, e.name);
+			if (e.isDirectory()) rec(p);
+			else if (e.isSymbolicLink()) {
+				let t;
+				try {
+					t = statSync(p);
+				} catch {
+					continue; //  壊れたリンク
+				}
+				if (!t.isDirectory() && take(p)) out.push(p);
+			} else if (take(p)) out.push(p);
+		}
+	};
+	rec(dir);
 	return out.sort();
 }
 
@@ -124,7 +146,13 @@ export function loadConfig(root, configPath) {
 }
 
 export const p = (cfg, keyPath) => join(cfg._root, lookup(cfg, keyPath));
-export const rel = (cfg, path) => relative(cfg._root, path).split("\\").join("/");
+//  path が root の下の正規化された絶対パスなら、relative と同じ結果を文字列の切り出しで作る（それ以外は relative に任せる）
+export const rel = (cfg, path) => {
+	const root = cfg._root;
+	if (sep === "/" && root.length > 1 && !root.endsWith("/") && path.length > root.length + 1 && path.startsWith(root) && path[root.length] === "/" && !/(^|\/)\.\.?(\/|$)|\/\/|\/$/.test(path.slice(root.length + 1)))
+		return path.slice(root.length + 1);
+	return relative(root, path).split("\\").join("/");
+};
 
 //  紐づきの検査に要る宣言（ADR-0056）。省略は設定エラーで、対象が無いなら { "none": "<理由>" } と宣言する。
 //  省略と不在を区別するのは、契約の auth: none / operations: {} と同じ（黙って検査を省かない）
@@ -709,7 +737,7 @@ const BUILTINS = new Set(builtinModules);
 function resolveSpecifier(cfg, lay, file, spec, cache) {
 	if (spec === "." || spec === ".." || spec.startsWith("./") || spec.startsWith("../")) return { abs: resolve(dirname(file), spec) };
 	if (spec.startsWith("/")) return { abs: spec };
-	const aliases = Object.entries(lay.aliases || {}).sort((a, b) => b[0].length - a[0].length);
+	const aliases = (cache.aliases ??= Object.entries(lay.aliases || {}).sort((a, b) => b[0].length - a[0].length));
 	for (const [prefix, dir] of aliases) {
 		if (spec === prefix.replace(/\/$/, "")) return { abs: join(cfg._root, dir) };
 		if (spec.startsWith(prefix)) return { abs: join(cfg._root, dir, spec.slice(prefix.length)) };
