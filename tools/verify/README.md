@@ -21,6 +21,7 @@ hook の設定例（`.claude/settings.local.json`）、拒否ログ、hook を�
 | 4 | `commands.list_entries`（アプリの入口の一覧を出す。unit のディレクトリで実行し、標準出力だけを一時ファイルに書く） → `lint entries --from <一時ファイル>`（契約に無い入口と、入口の無い操作）。コマンドが失敗したら、失敗の名前は `list_entries` で、突き合わせは実行しない。`a | b` の形のコマンドは、シェルが対応していれば pipefail を付けて実行する（左側の失敗も失敗にする）。止められたときも一時ファイルを残さない。monorepo では unit の設定のコマンドを unit のディレクトリで実行する。続けて `run cases --root <root> --config <設定ファイル> --docs <docs>`。実行する実例があるのにアダプターが無い場合と skip した例は、run cases 自身が失敗にする | fast 以上 | 収集 |
 | 5 | `commands.typecheck` → `commands.lint` → `commands.test` → `lint coverage`（`test` が書いた実行の記録を読む。`test` が通ったときだけ） → `commands.extra` の各コマンド（書いた順） | fast 以上 | 最初の失敗で停止 |
 | 6 | `commands.system`（シナリオテスト全件。ブラウザ / シミュレーター / 実機） | full | 5 が通ったときだけ実行 |
+| 7 | 設定の `rules` の反例。反例を決まった場所に一時的に置いて `check` のコマンドをもう一度実行し、落とすことを確かめる（`../lint-config/README.md` の「反例」。ADR-0083） | `check` のコマンドと同じ | `check` のコマンドが通ったときだけ実行。置いた反例は消す |
 
 `--level` で、どこまで実行するかを選ぶ（既定は `full`）。
 

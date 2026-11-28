@@ -21,6 +21,10 @@
 //         実行されなかったソースが無いか）→ commands.extra の各コマンド（書いた順）
 //    level full
 //      6. commands.system              シナリオテスト全件
+//    5〜6 の後
+//      7. rules の反例                  設定の rules の各項目の反例（counterexample.file）を、決まった場所（as）に一時的に置いて、
+//                                      check のコマンドをもう一度実行し、落ちることと、出力に反例の場所が出ることを確かめる（ADR-0083）。
+//                                      check のコマンドが通っていないとき、level が届かないときは、実行せずに skip として表示する
 //  1〜4 は全部実行して失敗を集める。5〜6 は、最初の失敗で止める（型が通らないのにテストを回しても意味がない）。
 //  level で実行しなかった検査は、skip として理由と一緒に返す（黙って省かない）。
 //
@@ -34,9 +38,9 @@
 //  制限時間を過ぎたコマンドは、プロセスグループごと止める（シェルの子として動くテストランナーを残さない）。
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { commandFile } from "./command-file.mjs";
 import { CONFIG_FILE, renamedConfigHint } from "./config.mjs";
 import { goalsRootOf } from "./spec-tree.mjs";
@@ -115,6 +119,23 @@ function readCommands(cfg, testsDeclared) {
 	return { keys, extra, extraError };
 }
 
+//  rules のうち、反例を実行で確かめられる形の項目: [{ name, check, file, as, expect }]。形の誤りは lint config（K2）が報告するので、ここでは読める分だけ使う
+const isText = (v) => typeof v === "string" && v.trim() !== "";
+function readRules(cfg) {
+	if (!isMap(cfg.rules)) return [];
+	const out = [];
+	for (const [name, r] of Object.entries(cfg.rules)) {
+		const ce = isMap(r) ? r.counterexample : null;
+		if (!isMap(ce) || !isText(r.check) || !isText(ce.file) || !isText(ce.as)) continue;
+		out.push({ name, check: r.check, file: ce.file, as: ce.as, expect: isText(ce.expect) ? ce.expect : null });
+	}
+	return out;
+}
+const outsideOf = (root, p) => {
+	const r = relative(root, p);
+	return r === "" || r === ".." || r.startsWith(`..${sep}`) || isAbsolute(r);
+};
+
 //  ---- 検査の実行 ------------------------------------------------------------
 
 //  実行中のコマンド（プロセスグループの先頭）。止められたら、これを止めてから自分も止まる
@@ -140,7 +161,7 @@ const onStop = (sig) => {
 		currentAbort?.();
 	} else stopSelf();
 };
-//  検査の途中で作った一時フォルダ。止められたときは finally に戻らないので、ここから消す
+//  検査の途中で作った一時フォルダと、プロジェクトの中に一時的に置いた反例。止められたときは finally に戻らないので、ここから消す
 const tempDirs = new Set();
 function stopSelf() {
 	for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
@@ -323,6 +344,7 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 		if (extraError) steps.push({ key: "extra", name: `extra${label}`, decl: { error: extraError }, need: 1 });
 		for (const x of extra) steps.push({ key: `extra.${x.name}`, name: `extra.${x.name}${label}`, decl: { cmd: x.cmd }, need: 1 });
 		steps.push({ key: "system", name: `system${label}`, decl: keys.system, need: 2 });
+		const passed = new Set(); //  実行して通ったコマンドのキー
 		for (const s of steps) {
 			if (s.decl.error) break; //  順序に意味がある（前提が欠けたまま後続を実行しない）
 			//  実行の記録の検査は test の直後にだけ実行する。宣言しているのに test を実行しないときは、その旨を表示する
@@ -343,7 +365,87 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 			//  （ファイルの時刻の粒度の分だけ、2 秒さかのぼる）
 			const since = Date.now() - 2000;
 			if (!(await run(s.name, s.decl.cmd, cwd))) break;
+			passed.add(s.key);
 			if (s.key === "test" && !(await run(`coverage${label}`, `node ${tool("lint coverage")} --root ${q(cwd)} --config ${q(cfgPath)} --since ${since}`))) break;
+		}
+		await probeRules(label, cwd, unitCfg, keys, passed);
+	};
+
+	//  7. rules の反例。check のコマンドごとに、反例をまとめて置いて 1 回実行する。出力に場所が出なかった反例
+	//  （最初の違反で止まるコマンドなど）だけ、1 つずつ置いて実行し直す
+	const probeRules = async (label, cwd, unitCfg, keys, passed) => {
+		const byCheck = new Map();
+		for (const r of readRules(unitCfg)) byCheck.set(r.check, [...(byCheck.get(r.check) ?? []), r]);
+		for (const [check, rules] of byCheck) {
+			const decl = keys[check];
+			if (!decl || !decl.cmd) continue; //  check がコマンドでない（lint config の K2 が報告する）
+			const names = rules.map((r) => `rules.${r.name}${label}`).join("、");
+			if (level < (check === "system" ? 2 : 1)) {
+				skip(`rules:${check}${label}`, `${names} の反例（--level ${LEVELS[level]} では commands.${check} を実行しない）`);
+				continue;
+			}
+			if (!passed.has(check)) {
+				skip(`rules:${check}${label}`, `${names} の反例（commands.${check}${label} が通っていないので、反例を落とすかを確かめられない）`);
+				continue;
+			}
+			let pending = rules;
+			const verdict = new Map(); //  rule → 落とさなかった理由（最後の実行のもの）
+			for (const group of rules.length > 1 ? [rules, ...rules.map((r) => [r])] : [rules]) {
+				const batch = group.filter((r) => pending.includes(r));
+				if (!batch.length) continue;
+				const placed = [];
+				let placeError = null;
+				try {
+					for (const r of batch) {
+						const src = resolve(cwd, r.file);
+						const dst = resolve(cwd, r.as);
+						if (outsideOf(cwd, src) || outsideOf(cwd, dst)) placeError = `rules.${r.name}: 反例の file と as は、設定ファイルがあるディレクトリの中に書く`;
+						else if (!existsSync(src)) placeError = `rules.${r.name}: 反例のファイルが無い: ${r.file}`;
+						else if (existsSync(dst)) placeError = `rules.${r.name}: 反例を置く場所に、すでにファイルがある: ${r.as}（ふだんは無い場所を書く。前の実行が残したものなら消す）`;
+						if (placeError) break;
+						const made = mkdirSync(dirname(dst), { recursive: true }); //  作ったフォルダのうち、いちばん上のもの
+						for (const p of [dst, made]) if (p) (placed.push(p), tempDirs.add(p));
+						copyFileSync(src, dst);
+					}
+					if (placeError) {
+						fail(`rules:${check}${label}`, placeError);
+						pending = [];
+						break;
+					}
+					ran++;
+					const res = await runStep(`rules:${check}${label}`, decl.cmd, cwd, opts.timeout);
+					const text = res.output.replace(/\\/g, "/");
+					for (const r of batch) {
+						const where = r.as.replace(/\\/g, "/").replace(/^\.\//, "");
+						const why = res.timedOut
+							? `commands.${check} が制限時間を過ぎた`
+							: res.ok
+								? `反例を置いても commands.${check} が通った。このコマンドは、この決めごとを確かめていない`
+								: !text.includes(where)
+									? `commands.${check} は落ちたが、出力に反例の場所 ${where} が出ていない（反例ではなく、別の理由で落ちている）`
+									: r.expect && !res.output.includes(r.expect)
+										? `commands.${check} は反例を落としたが、出力に expect の文字「${r.expect}」が出ていない（別の決めごとで落ちている）`
+										: null;
+						if (why === null) {
+							pending = pending.filter((x) => x !== r);
+							verdict.delete(r);
+							outputs.push({ name: `rules.${r.name}${label}`, ok: true, output: `反例 ${r.file} を ${where} に置くと、commands.${check} が落とす` });
+						} else verdict.set(r, { why, output: res.output });
+					}
+				} finally {
+					for (const p of placed.reverse()) {
+						rmSync(p, { recursive: true, force: true });
+						tempDirs.delete(p);
+					}
+				}
+			}
+			for (const r of pending) {
+				const v = verdict.get(r);
+				if (!v) continue;
+				const out = `rules.${r.name}: ${v.why}（反例 ${r.file} を ${r.as} に置いて実行した）\n${tailLines(v.output, 30).join("\n")}`;
+				outputs.push({ name: `rules.${r.name}${label}`, ok: false, output: out });
+				failures.push(configFailure(`rules.${r.name}${label}`, out));
+			}
 		}
 	};
 

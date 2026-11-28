@@ -765,3 +765,91 @@ test("verify --hook: 実際の lint spec / lint refs / run cases とテンプレ
 	assert.equal(r.status, 0, r.stderr + r.stdout);
 	assert.match(r.stdout, /終端ゲート通過（8 検査、skip: typecheck, lint, system）/);
 });
+
+//  ---- rules の反例（ADR-0083） -------------------------------------------------
+
+//  lint の代わりのコマンド: src の下に「FORBIDDEN」を含むファイルがあれば、その場所を出して落ちる。実行のたびに ran.txt に 1 行足す
+const FAKE_LINT = 'echo run >> ran.txt; if grep -rl FORBIDDEN src; then exit 1; fi';
+const ruleOf = (over = {}) => ({ source: "lint.config", check: "lint", counterexample: { file: "ce/layers.txt", as: "src/usecase/__layers.ts", ...over } });
+function ruleRoot(t, { rules = { layers: ruleOf() }, lint = FAKE_LINT, files = {} } = {}) {
+	const root = makeRoot(t, { commands: cmds({ lint }), rules }, { gitInit: false });
+	for (const [f, body] of Object.entries({ "lint.config": "", "ce/layers.txt": "FORBIDDEN\n", "src/a.ts": "ok\n", ...files })) {
+		mkdirSync(dirname(join(root, f)), { recursive: true });
+		writeFileSync(join(root, f), body);
+	}
+	return root;
+}
+
+test("verify --hook: rules の反例を決まった場所に置いて check のコマンドを実行し、落とせば通す。置いた反例は残さない", (t) => {
+	const tools = makeTools(t);
+	const root = ruleRoot(t);
+	const r = runGate(root, stop(root), { tools });
+	assert.equal(r.status, 0, r.stdout + r.stderr);
+	assert.equal(readFileSync(join(root, "ran.txt"), "utf8"), "run\nrun\n"); //  ふだんの実行と、反例を置いた実行
+	assert.ok(!existsSync(join(root, "src/usecase")), "置いた反例と、作ったフォルダが残っている");
+});
+
+test("verify --hook: 反例を置いても check のコマンドが通るなら、その決めごとを確かめていないとして失敗にする", (t) => {
+	const tools = makeTools(t);
+	const root = ruleRoot(t, { lint: "echo run >> ran.txt" });
+	const r = runGate(root, stop(root), { tools });
+	assert.equal(r.status, 2, r.stdout);
+	assert.deepEqual(last(root).failures, ["rules.layers"]);
+	assert.match(r.stderr, /rules\.layers: 反例を置いても commands\.lint が通った。このコマンドは、この決めごとを確かめていない（反例 ce\/layers\.txt を src\/usecase\/__layers\.ts に置いて実行した）/);
+	assert.ok(!existsSync(join(root, "src/usecase")));
+});
+
+test("verify --hook: check のコマンドが落ちても、出力に反例の場所や expect の文字が無ければ失敗にする", (t) => {
+	const tools = makeTools(t);
+	//  反例を置いたときだけ落ちるが、場所を出さない
+	const quiet = ruleRoot(t, { lint: "if grep -rlq FORBIDDEN src; then echo red; exit 1; fi" });
+	const q = runGate(quiet, stop(quiet), { tools });
+	assert.equal(q.status, 2, q.stdout);
+	assert.match(q.stderr, /commands\.lint は落ちたが、出力に反例の場所 src\/usecase\/__layers\.ts が出ていない/);
+	const other = ruleRoot(t, { rules: { layers: ruleOf({ expect: "no-restricted-imports" }) } });
+	const o = runGate(other, stop(other), { tools });
+	assert.equal(o.status, 2, o.stdout);
+	assert.match(o.stderr, /出力に expect の文字「no-restricted-imports」が出ていない/);
+	const named = ruleRoot(t, { rules: { layers: ruleOf({ expect: "no-restricted-imports" }) }, lint: `${FAKE_LINT.replace("exit 1", "echo no-restricted-imports; exit 1")}` });
+	assert.equal(runGate(named, stop(named), { tools }).status, 0);
+});
+
+test("verify --hook: 同じ check の反例はまとめて置いて 1 回で確かめ、出力に出なかった反例だけ 1 つずつ確かめ直す", (t) => {
+	const tools = makeTools(t);
+	const rules = { layers: ruleOf(), names: ruleOf({ file: "ce/names.txt", as: "src/__names.ts" }) };
+	const files = { "ce/names.txt": "FORBIDDEN\n" };
+	const all = ruleRoot(t, { rules, files });
+	assert.equal(runGate(all, stop(all), { tools }).status, 0);
+	assert.equal(readFileSync(join(all, "ran.txt"), "utf8"), "run\n".repeat(2));
+	//  最初の 1 件だけを出して止まるコマンド: まとめた実行で出なかった反例を、1 つずつ確かめ直す
+	const first = ruleRoot(t, { rules, files, lint: "echo run >> ran.txt; f=$(grep -rl FORBIDDEN src | sort | head -1); if [ -n \"$f\" ]; then echo $f; exit 1; fi" });
+	const r = runGate(first, stop(first), { tools });
+	assert.equal(r.status, 0, r.stdout + r.stderr);
+	assert.equal(readFileSync(join(first, "ran.txt"), "utf8"), "run\n".repeat(3)); //  ふだん、まとめて、残った 1 つ
+	//  片方の決めごとだけ確かめていないコマンド
+	const half = ruleRoot(t, { rules, files, lint: "if grep -rl FORBIDDEN src/usecase 2>/dev/null; then exit 1; fi" });
+	const h = runGate(half, stop(half), { tools });
+	assert.equal(h.status, 2, h.stdout);
+	assert.deepEqual(last(half).failures, ["rules.names"]);
+});
+
+test("verify --hook: check のコマンドが通っていないとき、level が届かないときは、反例を実行せずに skip として表示する", (t) => {
+	const tools = makeTools(t);
+	const red = ruleRoot(t, { files: { "src/a.ts": "FORBIDDEN\n" } });
+	const r = runGate(red, stop(red), { tools });
+	assert.deepEqual(last(red).failures, ["lint"]);
+	assert.match(r.stdout + r.stderr, /skip: rules\.layers の反例（commands\.lint が通っていないので、反例を落とすかを確かめられない）/);
+	const lint = ruleRoot(t);
+	const l = runGate(lint, stop(lint), { tools, args: ["--level", "lint"] });
+	assert.match(l.stdout, /skip: rules\.layers の反例（--level lint では commands\.lint を実行しない）/);
+	assert.ok(!existsSync(join(lint, "ran.txt")));
+});
+
+test("verify --hook: 反例を置く場所にすでにファイルがあれば、上書きせずに失敗にする", (t) => {
+	const tools = makeTools(t);
+	const root = ruleRoot(t, { files: { "src/usecase/__layers.ts": "ok\n" } });
+	const r = runGate(root, stop(root), { tools });
+	assert.equal(r.status, 2, r.stdout);
+	assert.match(r.stderr, /反例を置く場所に、すでにファイルがある: src\/usecase\/__layers\.ts/);
+	assert.equal(readFileSync(join(root, "src/usecase/__layers.ts"), "utf8"), "ok\n");
+});
