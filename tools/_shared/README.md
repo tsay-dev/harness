@@ -18,6 +18,7 @@
 | `glob.mjs` | 最小の glob（`**` `*` `?`、先頭の `!` で除外）。固定パスはそのファイルか配下を指す。パスはリポジトリ直下からの相対パス（区切りは `/`） | lint refs / lint coverage / guard / next-id / index |
 | `spec-cli.mjs` | 見つけた違反の集め方と報告、frontmatter を読んで曖昧な書き方を違反に積む関数、3 つのコマンドに共通の引数の読み方 | lint spec / lint git uc / convert |
 | `refs.mjs` | 紐づきの読み方: 設定の宣言の読み方と検査、仕様の木と横の文書（BR / NFR / ADR）の読み方、ID の定義の集め方、テストの注釈（`@covers` / `@scenario`）の数え方。検査が数えた ID と、採番が使用済みとみなす ID と、索引に出る ID が食い違わない | lint refs / next-id / index |
+| `js-imports.mjs` | JS / TS のファイルから、import の参照先を字句で集める（`import … from`、`export … from`、`import "x"`、`import("x")`、`require("x")`。コメント・文字列・正規表現の中は数えない）。lint refs の層の向き（C6）が使う（ADR-0082） |
 | `entry.mjs` | 3 つのコマンドに共通の引数と設定の読み方、設定の `entry`（本番の組み立てとテストの入口）の読み方（X1・X2 の判定。lint coverage の V5 も同じ読み方を使う） | lint entry / lint coverage / lint entries |
 | `git-rules.mjs` | 設定の `git` ブロックの読み方、コミットの `type` の閉じた語彙、検査しないブランチの判定、2 つのコマンドに共通の引数と違反の報告 | lint git branch / lint git message |
 | `suite.mjs` | 完了の判定が実行する検査の並び（level、monorepo の unit ごとの実行、`commands` の宣言の検査、制限時間）。1 回の実行と Stop フックが同じ並びを使う | verify |

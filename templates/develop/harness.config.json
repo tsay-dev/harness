@@ -91,9 +91,9 @@
         "infra"
       ]
     },
-    "import_patterns": [
-      "^\\s*import\\s.*from\\s+['\"][^'\"]*/{layer}(/|['\"])"
-    ]
+    "aliases": {
+      "@/": "src/"
+    }
   },
   "contract": {
     "error_source": "src/domain/errors.ts",

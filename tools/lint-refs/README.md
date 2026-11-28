@@ -64,7 +64,7 @@ none が通るのは、それを求める active な文書・fixed な契約が�
 | `tests.system` | 必須 / 可 | シナリオテスト。子: `dirs`・`extensions`・`test_pattern`（必須 / 不可）、`pending_pattern`（必須 / 可）、`scenario_placement`・`comment_pattern`（任意） | C15 / C20 |
 | `schema` | 必須 / 可 | スキーマ源。子: `files` か `dirs`（どちらか必須）、`extensions`（任意、既定 `.sql` `.prisma`）、`comment_pattern`（任意）。注釈は読まない。用語集の識別子を探す範囲に使う | C25 |
 | `contract` | 必須 / 可 | 子: `error_source`（エラーコードの正本のファイル）、`error_code_pattern`（捕捉 1 = コード） | C7 |
-| `layering` | 任意 | 層の向き。紐づきではないので省略できる | C6 |
+| `layering` | 任意 | 層の向き。紐づきではないので省略できる。子: `root`・`forbidden`（必須）、`layer_pattern`・`aliases`・`import_patterns`（下の「層の向き（C6）」） | C6 |
 
 `commands`・`policy`・`git`・`entry`・`coverage` の中身は lint refs の判定には使わない（`commands` は完了の判定と run cases、`entry`・`coverage` は lint coverage が読む）。`coverage` だけは、宣言されているかどうかを義務表（C26）が見る。
 `git.units` がある monorepo のルートで宣言が足りなければ、「unit ごとに `--root <unit>` で実行する」と案内して exit 2 にする。
@@ -147,6 +147,30 @@ active な文書・fixed な契約は「義務」を生む。義務がある範�
 - **テストが実行されること**は、C13 では確かめていない（見るのは `@covers BR-nnn` の注釈があることまで）。規則のテストは `tests.dirs` の中に置き、`tests.dirs` のテストは `commands.test` か `commands.extra` のどれかが実行する、という決まりにする。実 DB が要るので、スタックの規約が定める結合スイートに置くことが多い。そのスイートのコマンドを `commands.extra` に書かなければ、完了の判定は実行しない。
 - 「どの規則にも対応しない DB の制約」は検出しない（スキーマの制約は読まない）。
 
+## 層の向き（C6）
+
+`layering` は、どの層がどの層を import してはいけないかを宣言する。
+
+```json
+"layering": {
+  "root": "src",
+  "layer_pattern": "{layer}",
+  "forbidden": { "domain": ["usecase", "infra"], "usecase": ["infra"] },
+  "aliases": { "@/": "src/" }
+}
+```
+
+- **層の決め方**: `root` の下のパスのどの階層が層の名前かを、`layer_pattern` で決める。`{layer}`（既定）は `root` の直下の第一階層、`*/{layer}` は第二階層（`root` が `src/features` なら `src/features/<機能>/<層>`）。
+- **見るファイル**: `root` の下の、`source` の範囲（`source.dirs`・`source.extensions`）に入るファイル。テストを `source.dirs` から外していれば、テストの import は見ない。
+- **JS / TS のファイル**（`.js` `.jsx` `.mjs` `.cjs` `.ts` `.tsx` `.mts` `.cts`）は、import の参照先を字句で集める（`tools/_shared/js-imports.mjs`。ADR-0082）。`import … from`（何行に分かれていてもよい）、`export … from`、副作用だけの `import "x"`、動的 `import("x")`、型の位置の `import("x")`、`require("x")` を拾い、コメント・文字列・正規表現の中は数えない。
+  - 参照先は、文字ではなく**指している先のパス**で判定する。相対パスはそのファイルから解決し、解決したパスが属する層が `forbidden` にあれば違反。層のディレクトリそのもの（`../infra`）を指す import も、その層への依存に数える。
+  - `@/` のような別名は、`aliases` に `{ "<接頭辞>": "<プロジェクトのルートからのディレクトリ>" }` で書く。tsconfig の `paths` は読まない。
+  - 相対パスでも別名でもない参照先は、`node:` などの接頭辞つき、Node の組み込み、そのファイルから上の `package.json` が依存（`dependencies` / `devDependencies` / `peerDependencies` / `optionalDependencies`）に挙げるパッケージなら、外のパッケージとして層の判定から外す。どれでもなければ、「どこを指すか分からない」として違反にする（別名の書き漏らしで、層をまたぐ import を黙って通さない）。
+  - `import()` / `require()` の参照先が文字列 1 つでない（変数、`${}` を含むテンプレート、連結）ときは、「判定できない」として違反にする。
+  - JS / TS のファイルには `import_patterns` を使わない。`source.extensions` が JS / TS だけなのに書いてあれば設定エラー。
+- **それ以外の言語のファイル**は、`import_patterns`（`{layer}` を含む正規表現の配列）をファイルの文字に当てる。`{layer}` を禁止された層の名前に置き換え、どれかが一致すれば違反。行ごとの正規表現なので、複数行に分けた書き方や、パターンに書いていない書き方は見落とす。`source.extensions` に JS / TS でない拡張子があるのに `import_patterns` が無ければ設定エラー。
+- **限界**: 構文木は作らない。JSX の本文に引用符や `/` を書いた行は字句の区切りを誤りうるが、誤りはその行の中に留まる。層をファイルの接尾辞で分ける構成（`*.service.ts`）と、同じモジュールに層があり互いに import しない言語（単一モジュールの Swift アプリ）は、C6 では表せない。一致する対象が無いときの C6 の沈黙は証明ではないので、プラットフォームの linter で方向を保証し、`layering` は省略する。
+
 ## 検査の一覧（C1〜C26）
 
 C5・C14・C19・C21・C23・C27 は欠番。実装とスキーマの注釈（`@implements` / `@operation`）と、実現単位・技術部品の置き場の分類を読む検査だったので廃止した（ADR-0070）。
@@ -158,7 +182,7 @@ C5・C14・C19・C21・C23・C27 は欠番。実装とスキーマの注釈（`@
 | C2 | `active` REQ に `## 検証方針` 節がない | R-1002 |
 | C3 | テストが存在しない、または撤回済みの REQ / BR を `@covers` する | R-602 |
 | C4 | 撤回済みでない BR がどの UC / REQ にも参照されない（死んだ規則。撤回済みの BR は対象外。ADR-0069） | R-103 |
-| C6 | 層が禁止された層を import する（設定の `layering`。`layer_pattern` が層のパス階層を指定し、`{layer}` = `root` 配下の第一階層、`*/{layer}` = 第二階層、例: `Features/<name>/Domain`）。C6 は `import_patterns` だけを見る。同じモジュールに層があり互いに import しない言語（単一モジュール Swift アプリ）では一致対象がなく、正常な C6 は沈黙であり証明ではない。代わりにプラットフォーム linter で方向を保証し、`layering` は省略する | R-702 |
+| C6 | 層が禁止された層を import する（設定の `layering`。下の「層の向き（C6）」）。JS / TS では、参照先を文字列 1 つで書いていない `import()` / `require()` と、`package.json` の依存にも `layering.aliases` にも無い参照先も違反 | R-702 |
 | C7 | 実装のエラーコード（`contract.error_source` の `error_code_pattern` の一致）が `docs.shared` の `errorCodes` の部分集合ではない | R-703 |
 | C8 | `active` GOAL を実現する UC がない | — |
 | C9 | GOAL のフォルダと概要の GOAL の行の対応（行が無い、行が `planned`、同じ GOAL のフォルダが 2 つ、`docs.overview` が none）、概要へ移した古い文書（`00-vision.md`・`02-actors.md`・`goals-backlog.md`・`GOAL.md`。frontmatter の id でも見つける）の残り、やめた文書（`design.md`・`verification/GLOBAL.md`。frontmatter の id `VERIFICATION_GLOBAL` でも見つける。ADR-0077）の残り、概要の表の読めない行。配置と frontmatter が不一致: ディレクトリ接頭辞 ≠ `id`、`UC.md` 欠落、`REQ-nnn.md` が残っている（REQ は `UC.md` の「要件」の節に書く。ADR-0067）、「要件」の節の書き方の誤り（節の外の `### REQ-nnn`、節が 2 つ、書けない項目）、UC の `goal:` ≠ そのディレクトリ。goals 配下で検査の対象にならない文書（`_shared` 以外の `_` ディレクトリ、`id` を持つのに配置に無い md）も違反 | R-1006 / R-1007 |
