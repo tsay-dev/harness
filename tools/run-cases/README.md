@@ -10,8 +10,9 @@ harness に同梱する依存なしの Node ツール。利用プロジェクト
 少なくとも成功例一つと、各 `errors[].code` の失敗例一つがある（lint spec が保証）。それらを fixture とする。
 run cases は各例を**利用プロジェクトが書いたアダプタープロセス**で実装へ渡し、応答を例に照らして判定する。
 
-- 成功例（`response:` があり `error:` がない）は、例の response を含む形状の response を返す必要がある
-  （部分集合の一致。下記参照）。
+- 成功例（`response:` があり `error:` がない）は、例の response を含む response を返す必要がある
+  （部分集合の一致。下記参照）。返した response は、契約の `response` の形にも合う必要がある
+  （型、`required`、`enum` など。契約の `properties` に無い項目を返せば失敗。下記「応答の形」）。
 - 失敗例（`error: CODE`）は、正確にそのコードの error を返す必要がある。
 
 これにより、agent が両方を読む代わりに機械で契約 ↔ 実装の接続を検査する。意味は検査しない。
@@ -142,12 +143,33 @@ pass 2 / fail 1 / skip 1 (skip は検査されていないので失敗に数え�
 
 - プリミティブ（string / number / boolean / null）は厳密に等しい（`===`）。
 - 配列は**同じ長さ**で、各要素が同じ index の要素の部分集合。
-- object は例の全キーが応答に存在し、その部分集合であること。**応答の追加キーは許可**する
-  （契約の `additionalProperties` は lint spec の関心であり、このツールの対象ではない）。
+- object は例の全キーが応答に存在し、その部分集合であること。例に書いていないキーは、この一致では見ない
+  （契約に無い項目を返していないかは、下の「応答の形」が見る）。
 
 最初の不一致をパスで報告する: `items[0].status: 期待 "ok" / 実際 "pending"`。
 欠落キーは `実際 (無し)`、長さの不一致は `期待 長さ 2 / 実際 長さ 3`。
 成功例への `error` 応答は `期待: 正常 / 実際: error CODE` で失敗する。
+
+### 応答の形
+
+成功例では、上の一致に加えて、実際の `response` 全体を契約の `response` の形と照合する（ADR-0081）。
+実例に書いていない項目も対象になる。
+
+- 読むキー: `type`（`integer` は整数だけ）、`nullable`、`enum`、`const`、`required`、`properties`、`additionalProperties`、
+  `items`、`minItems` / `maxItems`、`minLength` / `maxLength`、`pattern`、`minimum` / `maximum`、`allOf` / `anyOf` / `oneOf`、`$ref`
+  （契約の `#/schemas/<名前>` と、`_shared/components.yaml#/schemas/<名前>`）。ほかのキー（`description`、`format` など）は読まない。
+- **`properties` を書いた object は閉じている。** `properties` に無い項目が返れば失敗にする
+  （`desk: 契約に無い項目（実際 "A-1"）`）。入れ子の object と配列の要素も同じ。
+- 余分な項目を認めるのは、契約がその object に `additionalProperties: true` と書いたときだけ。
+  `additionalProperties` に形を書けば、余分な項目をその形と照合する。
+- `properties` を書いていない object（`type: object` だけ）は、項目を宣言していないので中を見ない。
+  `additionalProperties: false` を足せば、空でなければ失敗になる。
+- `allOf` は、枝の `properties` を合わせて 1 つの object として見る。
+- 契約の操作に `response` が無ければ、形の照合はしない。
+- アダプターが、実装の応答から確かめたい事実だけを JSON にして返す操作（画像や HTML を返す操作）も同じ。
+  アダプターが返す項目は、契約の `response` に書く。
+
+不一致はパスで報告する: `seat.desk: 契約に無い項目…`、`name: 契約の型は string / 実際 5`、`name: 契約の required の項目が無い`。
 
 **失敗例**の応答は**同じコード**の `error` でなければならない。`response` は失敗
 （`期待: error CODE / 実際: 正常`）。異なるコードも失敗（`期待: error A / 実際: error B`）。
@@ -157,6 +179,8 @@ pass 2 / fail 1 / skip 1 (skip は検査されていないので失敗に数え�
 
 - 例に書いた観測者ごとに、応答の `events.<観測者>` が**同じ件数・同じ順序**で、各項目の `entry` が厳密に等しく、
   `payload` は上と同じ部分集合の一致。余分なイベントも、届くはずのない相手への配信も失敗になる。
+- 届いたイベントの `payload` は、そのイベントの操作（`transport: stream`、`direction: inbound` で `entry` が同じもの）の
+  `request` の形とも照合する（「応答の形」と同じ規則。契約に無い項目を持つ payload は失敗）。
 - 例に書いた観測者の `[]` は「届かない」の宣言。例に書いていない観測者は照合しない。
 - 不一致は `events.roommate[0].entry: 期待 "messagePosted" / 実際 "memberLeft"`、
   `events.self: 期待 長さ 0 / 実際 長さ 1` のようにパスで報告する。

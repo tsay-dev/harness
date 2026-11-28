@@ -101,7 +101,7 @@ operations:
 //  全 pass になる既定の表
 const OK_TABLE = {
 	replies: {
-		"doThing:abc": { response: { id: 1, status: "ok", extra: "ignored" } },
+		"doThing:abc": { response: { id: 1, status: "ok" } },
 		"doThing:": { error: "INVALID_INPUT" },
 		"readThing:7": { response: { id: 7 } },
 		"readThing:0": { error: "NOT_FOUND" },
@@ -419,8 +419,8 @@ const STREAM_OK = {
 	replies: {
 		"move:abc": {
 			response: { at: "abc" },
-			//  payload の追加キーと、例に書いていない観測者（stranger）は見ない
-			events: { self: [], neighbor: [{ entry: "avatarMoved", payload: { userId: "u1", at: "abc", seq: 9 } }], stranger: [{ entry: "x" }] },
+			//  例に書いていない観測者（stranger）は見ない
+			events: { self: [], neighbor: [{ entry: "avatarMoved", payload: { userId: "u1", at: "abc" } }], stranger: [{ entry: "x" }] },
 		},
 		"move:": { error: "INVALID_INPUT", events: { neighbor: [] } },
 		"avatarLeft:": { events: { neighbor: [{ entry: "avatarLeft", payload: { userId: "u1" } }] } },
@@ -474,4 +474,65 @@ test("stream: 例が events を持つのに応答に events が無ければア�
 	const r = run(root);
 	assert.equal(r.status, 2, r.stdout + r.stderr);
 	assert.match(r.stdout + r.stderr, /例が events を持つのに応答に events が無い/);
+});
+
+//  ---- 応答の形の照合（ADR-0081） ---------------------------------------------------
+
+//  doThing の response を差し替えた契約と、その応答で実行する
+const shapeRun = (t, { response, reply, example = "{ id: 1 }", extraTop = "", components = null }) => {
+	const contract = CONTRACT.replace(/    response:\n      type: object\n      required: \[id, status\]\n      properties:\n        id: \{ type: integer \}\n        status: \{ type: string, const: ok \}\n/, `    response: ${response}\n`).replace("response: { id: 1, status: ok }", `response: ${example}`) + extraTop;
+	assert.notEqual(contract, CONTRACT + extraTop);
+	const root = makeHost({ contract, table: { replies: { ...OK_TABLE.replies, "doThing:abc": { response: reply } } } });
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	if (components) writeFileSync(join(root, "docs", "_shared", "components.yaml"), COMPONENTS + components);
+	return run(root);
+};
+
+test("形: 契約の properties に無い項目を返せば fail（実例に書いていない項目も見逃さない）", (t) => {
+	const root = makeHost({ table: { replies: { ...OK_TABLE.replies, "doThing:abc": { response: { id: 1, status: "ok", desk: "A-1" } } } } });
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const r = run(root);
+	assert.equal(r.status, 1, r.stdout);
+	assert.match(r.stdout, /fail {2}UC-001 doThing\.ok {2}desk: 契約に無い項目（実際 "A-1"）。契約の properties に書くか、返すのをやめる/);
+});
+
+for (const [name, response, reply, want] of [
+	["additionalProperties: true と書いた object は余分を認める", "{ type: object, properties: { id: { type: integer } }, additionalProperties: true }", { id: 1, more: 1 }, null],
+	["additionalProperties に形を書けば、余分な項目をその形で照合する", "{ type: object, properties: { id: { type: integer } }, additionalProperties: { type: string } }", { id: 1, more: 1 }, /more: 契約の型は string \/ 実際 1/],
+	["properties を書いていない object は、中を見ない", "{ type: object }", { id: 1, more: 1 }, null],
+	["properties が無くても additionalProperties: false なら余分は fail", "{ type: object, additionalProperties: false }", { id: 1 }, /id: 契約に無い項目/],
+	["入れ子の object の余分も fail", "{ type: object, properties: { id: { type: integer }, seat: { type: object, properties: { no: { type: integer } } } } }", { id: 1, seat: { no: 2, desk: "A" } }, /seat\.desk: 契約に無い項目/],
+	["配列の要素の余分も fail", "{ type: object, properties: { id: { type: integer }, items: { type: array, items: { type: object, properties: { no: { type: integer } } } } } }", { id: 1, items: [{ no: 1 }, { no: 2, x: 0 }] }, /items\[1\]\.x: 契約に無い項目/],
+	["型が違う", "{ type: object, properties: { id: { type: integer }, name: { type: string } } }", { id: 1, name: 5 }, /name: 契約の型は string \/ 実際 5/],
+	["integer に小数", "{ type: object, properties: { id: { type: number }, n: { type: integer } } }", { id: 1, n: 1.5 }, /n: 契約の型は integer \/ 実際 1\.5/],
+	["required の項目が無い（実例に書いていなくても）", "{ type: object, required: [id, name], properties: { id: { type: integer }, name: { type: string } } }", { id: 1 }, /name: 契約の required の項目が無い/],
+	["enum に無い値", "{ type: object, properties: { id: { type: integer }, state: { type: string, enum: [open, closed] } } }", { id: 1, state: "lost" }, /state: 契約の enum（"open" \/ "closed"）に無い値 "lost"/],
+	["nullable: true は null を通す", "{ type: object, properties: { id: { type: integer }, note: { type: string, nullable: true } } }", { id: 1, note: null }, null],
+	["nullable でない項目の null は fail", "{ type: object, properties: { id: { type: integer }, note: { type: string } } }", { id: 1, note: null }, /note: 契約の型は string \/ 実際 null/],
+	["allOf は、枝の項目を合わせて 1 つの object として見る", "{ allOf: [{ type: object, properties: { id: { type: integer } } }, { type: object, properties: { name: { type: string } } }] }", { id: 1, name: "a" }, null],
+	["allOf のどの枝にも無い項目は fail", "{ allOf: [{ type: object, properties: { id: { type: integer } } }, { type: object, properties: { name: { type: string } } }] }", { id: 1, name: "a", desk: 1 }, /desk: 契約に無い項目/],
+	["anyOf のどの形にも合わない", "{ type: object, properties: { id: { anyOf: [{ type: string }, { type: boolean }] } } }", { id: 1 }, /id: 契約の anyOf のどの形にも合わない/],
+]) {
+	test(`形: ${name}`, (t) => {
+		const r = shapeRun(t, { response, reply });
+		if (want === null) return assert.equal(r.status, 0, r.stdout + r.stderr);
+		assert.equal(r.status, 1, r.stdout + r.stderr);
+		assert.match(r.stdout, want);
+	});
+}
+
+test("形: $ref（契約の schemas と _shared）の先の形で照合し、先に無い項目は fail", (t) => {
+	const response = '{ type: object, properties: { id: { type: integer }, seat: { $ref: "#/schemas/Seat" }, owner: { $ref: "../../../_shared/components.yaml#/schemas/Owner" } } }';
+	const extraTop = "schemas:\n  Seat:\n    type: object\n    properties:\n      no: { type: integer }\n";
+	const components = "schemas:\n  Owner:\n    type: object\n    required: [name]\n    properties:\n      name: { type: string }\n";
+	assert.equal(shapeRun(t, { response, extraTop, components, reply: { id: 1, seat: { no: 1 }, owner: { name: "a" } } }).status, 0);
+	assert.match(shapeRun(t, { response, extraTop, components, reply: { id: 1, seat: { no: 1, desk: "A" }, owner: { name: "a" } } }).stdout, /seat\.desk: 契約に無い項目/);
+	assert.match(shapeRun(t, { response, extraTop, components, reply: { id: 1, seat: { no: 1 }, owner: {} } }).stdout, /owner\.name: 契約の required の項目が無い/);
+	assert.match(shapeRun(t, { response: '{ type: object, properties: { id: { $ref: "#/schemas/Nothing" } } }', reply: { id: 1 } }).stdout, /fail {2}UC-001 doThing\.ok {2}id: 契約の \$ref の先が無い: #\/schemas\/Nothing/);
+});
+
+test("形: 届いたイベントの payload も、そのイベントの操作の request の形と照合する", (t) => {
+	const r = run(streamHost(t, { "move:abc": { response: { at: "abc" }, events: { self: [], neighbor: [{ entry: "avatarMoved", payload: { userId: "u1", at: "abc", seq: 9 } }] } } }));
+	assert.equal(r.status, 1, r.stdout);
+	assert.match(r.stdout, /fail {2}UC-001 move\.ok {2}events\.neighbor\[0\]\.payload\.seq: 契約に無い項目/);
 });

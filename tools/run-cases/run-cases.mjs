@@ -19,8 +19,11 @@
 //    実行する実例があるのにアダプタが未宣言なら失敗（1）。実例が 1 件も無いときだけアダプタなしで 0 で終わる（ADR-0056）。
 //
 //  判定（1 例ごと）:
-//    正常例（response あり / error なし）: 応答が response で、例の response が実際の response の部分集合であること
-//      （プリミティブは厳密一致、配列は同じ長さで要素ごとに部分集合、オブジェクトは例のキーが全部あり、実際側の余分なキーは許す）
+//    正常例（response あり / error なし）: 応答が response で、次の 2 つが成り立つこと
+//      1. 例の response が実際の response の部分集合（プリミティブは厳密一致、配列は同じ長さで要素ごとに部分集合、オブジェクトは例のキーが全部ある）
+//      2. 実際の response が、契約の response の形に合う（型・required・enum など。properties に無い項目が返れば fail。
+//         余分を認めるのは、契約が additionalProperties: true か形を書いた object だけ。ADR-0081）
+//      届いたイベントの payload も、そのイベントの操作（stream / inbound）の request の形と同じように照合する
 //    異常例（error あり）: 応答が同じ code の error であること。response が返れば fail、別 code も fail
 //    skip 応答: 理由つきで skip に数え、失敗として扱う（紐づきに例外を作らない。ADR-0056）
 //    response も error も無い例: 例の不備として fail
@@ -39,7 +42,7 @@
 //
 
 import { existsSync, readFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { lineOf, parseStrictYaml } from "../_shared/strict-yaml.mjs";
 import { CONFIG_FILE, renamedConfigHint } from "../_shared/config.mjs";
@@ -87,6 +90,12 @@ function planContract(file, root, opts) {
 	const ops = root["operations"];
 	if (!isMap(ops) || Object.keys(ops).length === 0) return { uc, items: [] }; //  境界ゼロは黙って飛ばす
 
+	//  届くイベントの形（entry → その操作の request）。payload の照合に使う
+	const eventShapes = new Map();
+	for (const op of Object.values(ops))
+		if (isMap(op) && op["transport"] === "stream" && op["direction"] === "inbound" && typeof op["entry"] === "string" && isMap(op["request"])) eventShapes.set(op["entry"], op["request"]);
+	const resolveRef = refResolver(file, root);
+
 	const items = [];
 	for (const [name, op] of Object.entries(ops)) {
 		if (!isMap(op)) continue;
@@ -100,6 +109,7 @@ function planContract(file, root, opts) {
 				item.malformed = "例が不正: response も error も events も無い";
 			} else {
 				item.expected = c;
+				item.shape = { response: isMap(op["response"]) ? op["response"] : null, events: eventShapes, file, resolveRef };
 				item.request = {
 					uc,
 					operation: name,
@@ -153,6 +163,139 @@ function subsetMismatch(expected, actual, path = "") {
 const mismatchText = (m) =>
 	m.raw ? `${m.path}: 期待 ${m.expected} / 実際 ${m.actual}` : `${m.path}: 期待 ${show(m.expected)} / 実際 ${show(m.actual)}`;
 
+//  ---- 応答の形の照合 -----------------------------------------------------------
+//
+//  実例との部分集合の一致だけでは、契約に無い項目を返していても通る。実際の応答を、契約の response の形と照合する（ADR-0081）。
+//  読むキー: type / nullable / enum / const / required / properties / additionalProperties / items / minItems / maxItems /
+//  minLength / maxLength / pattern / minimum / maximum / allOf / anyOf / oneOf / $ref。ほかのキー（description、format など）は読まない。
+//  properties を書いた object は閉じている: properties に無い項目は fail。余分を認めるのは additionalProperties: true か、形を書いたときだけ。
+//  properties を書いていない object（type: object だけ）は、項目を宣言していないので中を見ない
+
+//  $ref（"#/schemas/X"、"../../../_shared/components.yaml#/schemas/X"）を引く。戻り: { schema, file } | { error }
+function refResolver(file, doc) {
+	const docs = new Map([[file, doc]]);
+	return (ref, from) => {
+		const hash = ref.indexOf("#");
+		const pathPart = hash < 0 ? ref : ref.slice(0, hash);
+		const target = pathPart ? resolve(dirname(from), pathPart) : from;
+		if (!docs.has(target)) {
+			if (!existsSync(target)) return { error: `$ref のファイルが無い: ${ref}` };
+			const { root, problems } = parseStrictYaml(readFileSync(target, "utf8"));
+			if (problems.length) return { error: `$ref のファイルが読めない: ${ref}` };
+			docs.set(target, root);
+		}
+		let node = docs.get(target);
+		for (const key of (hash < 0 ? "" : ref.slice(hash + 1)).split("/").filter(Boolean)) {
+			if (!isMap(node) || !(key in node)) return { error: `$ref の先が無い: ${ref}` };
+			node = node[key];
+		}
+		return isMap(node) ? { schema: node, file: target } : { error: `$ref の先が形でない: ${ref}` };
+	};
+}
+
+const MAX_REF_DEPTH = 50; //  自分を指す $ref で止まらなくならないための上限
+const kindOf = (v) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v === "object" ? "object" : typeof v);
+const typeOk = (t, v) => (t === "integer" ? Number.isInteger(v) : t === "number" ? typeof v === "number" : kindOf(v) === t);
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+//  その object の形が宣言している項目の名前（$ref と allOf をたどって集める）。
+//  戻り: { keys, declared（properties を 1 つでも書いたか）, extra（additionalProperties の値。未指定は undefined） }
+function declaredKeys(schema, ctx, depth = 0, acc = { keys: new Set(), declared: false, extra: undefined }) {
+	if (!isMap(schema) || depth > MAX_REF_DEPTH) return acc;
+	if (typeof schema["$ref"] === "string") {
+		const r = ctx.resolveRef(schema["$ref"], ctx.file);
+		if (r.schema) declaredKeys(r.schema, { ...ctx, file: r.file }, depth + 1, acc);
+	}
+	if (isMap(schema["properties"])) {
+		acc.declared = true;
+		for (const k of Object.keys(schema["properties"])) acc.keys.add(k);
+	}
+	if (schema["additionalProperties"] !== undefined && acc.extra !== true) acc.extra = schema["additionalProperties"];
+	if (Array.isArray(schema["allOf"])) for (const b of schema["allOf"]) declaredKeys(b, ctx, depth + 1, acc);
+	return acc;
+}
+
+//  値が形に合うか。最初の不一致を文で返す（合えば null）。
+//  inner は、allOf の枝と $ref の先を読んでいる間（余分な項目は、外側の object でまとめて 1 回だけ見る）
+function shapeMismatch(schema, value, path, ctx, depth = 0, inner = false) {
+	if (!isMap(schema)) return null;
+	const at = path || "(root)";
+	if (depth > MAX_REF_DEPTH) return `${at}: 契約の $ref が循環している`;
+	if (value === null && schema["nullable"] === true) return null;
+	if (typeof schema["$ref"] === "string") {
+		const r = ctx.resolveRef(schema["$ref"], ctx.file);
+		if (r.error) return `${at}: 契約の ${r.error}`;
+		const m = shapeMismatch(r.schema, value, path, { ...ctx, file: r.file }, depth + 1, true);
+		if (m) return m;
+	}
+	const types = schema["type"] === undefined ? null : [].concat(schema["type"]);
+	if (types && !types.some((t) => typeOk(t, value))) return `${at}: 契約の型は ${types.join(" | ")} / 実際 ${show(value)}`;
+	if (Array.isArray(schema["enum"]) && !schema["enum"].some((e) => same(e, value))) return `${at}: 契約の enum（${schema["enum"].map(show).join(" / ")}）に無い値 ${show(value)}`;
+	if (schema["const"] !== undefined && !same(schema["const"], value)) return `${at}: 契約の const は ${show(schema["const"])} / 実際 ${show(value)}`;
+	if (typeof value === "string") {
+		if (typeof schema["minLength"] === "number" && [...value].length < schema["minLength"]) return `${at}: 契約の minLength ${schema["minLength"]} より短い（実際 ${show(value)}）`;
+		if (typeof schema["maxLength"] === "number" && [...value].length > schema["maxLength"]) return `${at}: 契約の maxLength ${schema["maxLength"]} より長い（実際 ${[...value].length} 字）`;
+		if (typeof schema["pattern"] === "string") {
+			let re = null;
+			try {
+				re = new RegExp(schema["pattern"], "u");
+			} catch {
+				return `${at}: 契約の pattern が正規表現として読めない: ${schema["pattern"]}`;
+			}
+			if (!re.test(value)) return `${at}: 契約の pattern ${schema["pattern"]} に合わない（実際 ${show(value)}）`;
+		}
+	}
+	if (typeof value === "number") {
+		if (typeof schema["minimum"] === "number" && value < schema["minimum"]) return `${at}: 契約の minimum ${schema["minimum"]} より小さい（実際 ${value}）`;
+		if (typeof schema["maximum"] === "number" && value > schema["maximum"]) return `${at}: 契約の maximum ${schema["maximum"]} より大きい（実際 ${value}）`;
+	}
+	if (Array.isArray(value)) {
+		if (typeof schema["minItems"] === "number" && value.length < schema["minItems"]) return `${at}: 契約の minItems ${schema["minItems"]} より少ない（実際 長さ ${value.length}）`;
+		if (typeof schema["maxItems"] === "number" && value.length > schema["maxItems"]) return `${at}: 契約の maxItems ${schema["maxItems"]} より多い（実際 長さ ${value.length}）`;
+		if (isMap(schema["items"]))
+			for (let i = 0; i < value.length; i++) {
+				const m = shapeMismatch(schema["items"], value[i], `${path}[${i}]`, ctx, depth + 1);
+				if (m) return m;
+			}
+	}
+	if (isMap(value)) {
+		const sub = (k) => (path ? `${path}.${k}` : k);
+		if (Array.isArray(schema["required"])) for (const k of schema["required"]) if (!(k in value)) return `${sub(k)}: 契約の required の項目が無い`;
+		if (isMap(schema["properties"]))
+			for (const [k, s] of Object.entries(schema["properties"])) {
+				if (!(k in value)) continue;
+				const m = shapeMismatch(s, value[k], sub(k), ctx, depth + 1);
+				if (m) return m;
+			}
+	}
+	for (const b of Array.isArray(schema["allOf"]) ? schema["allOf"] : []) {
+		const m = shapeMismatch(b, value, path, ctx, depth + 1, true);
+		if (m) return m;
+	}
+	for (const word of ["anyOf", "oneOf"]) {
+		if (!Array.isArray(schema[word])) continue;
+		const misses = schema[word].map((b) => shapeMismatch(b, value, path, ctx, depth + 1));
+		const hit = misses.filter((m) => m === null).length;
+		if (hit === 0) return `${at}: 契約の ${word} のどの形にも合わない（1 つ目: ${misses[0] ?? "形が無い"}）`;
+		if (word === "oneOf" && hit > 1) return `${at}: 契約の oneOf の形の ${hit} つに合う（1 つだけに合うこと）`;
+	}
+	//  余分な項目は、$ref と allOf をたどり終えた外側で 1 回だけ見る
+	if (isMap(value) && !inner) {
+		const d = declaredKeys(schema, ctx);
+		const closed = d.extra === false || (d.declared && d.extra !== true && !isMap(d.extra));
+		for (const k of Object.keys(value)) {
+			if (d.keys.has(k)) continue;
+			const p = path ? `${path}.${k}` : k;
+			if (closed) return `${p}: 契約に無い項目（実際 ${show(value[k])}）。契約の properties に書くか、返すのをやめる（余分を認める object には additionalProperties: true と書く）`;
+			if (isMap(d.extra)) {
+				const m = shapeMismatch(d.extra, value[k], p, ctx, depth + 1);
+				if (m) return m;
+			}
+		}
+	}
+	return null;
+}
+
 //  1 例の判定。応答の「形」が壊れている場合は fail ではなくアダプタ異常（呼び出し側が 2 で落とす）
 function judge(item, reply) {
 	if (typeof reply.skip === "string") return { verdict: "skip", detail: reply.skip };
@@ -168,24 +311,32 @@ function judge(item, reply) {
 		//  異常例: 同じ code の error だけが pass
 		if (hasResponse) return { verdict: "fail", detail: `期待: error ${ex["error"]} / 実際: 正常` };
 		if (reply.error !== ex["error"]) return { verdict: "fail", detail: `期待: error ${ex["error"]} / 実際: error ${reply.error}` };
-		return judgeEvents(ex, reply) ?? { verdict: "pass", detail: `error ${reply.error}` };
+		return judgeEvents(ex, reply, item.shape) ?? { verdict: "pass", detail: `error ${reply.error}` };
 	}
 	if (!eventsOnly) {
 		//  正常例: response で、例が実際の部分集合
 		if (hasError) return { verdict: "fail", detail: `期待: 正常 / 実際: error ${reply.error}` };
 		const m = subsetMismatch(ex["response"], reply.response);
 		if (m) return { verdict: "fail", detail: mismatchText(m) };
+		const s = item.shape.response && shapeMismatch(item.shape.response, reply.response, "", item.shape);
+		if (s) return { verdict: "fail", detail: s };
 	}
-	return judgeEvents(ex, reply) ?? { verdict: "pass", detail: "" };
+	return judgeEvents(ex, reply, item.shape) ?? { verdict: "pass", detail: "" };
 }
 
-//  届いたイベントの照合。観測者ごとに種別・件数・順序が一致し、payload は例が実際の部分集合（ADR-0061）。
+//  届いたイベントの照合。観測者ごとに種別・件数・順序が一致し、payload は例が実際の部分集合（ADR-0061）で、
+//  そのイベントの操作（stream / inbound）の request の形に合うこと。
 //  例に書いていない観測者は見ない（書いた観測者の [] は「届かない」の宣言）。不一致が無ければ null
-function judgeEvents(ex, reply) {
+function judgeEvents(ex, reply, shape) {
 	if (!isMap(ex["events"])) return null;
 	for (const [who, list] of Object.entries(ex["events"])) {
 		const m = subsetMismatch(list, reply.events[who], `events.${who}`);
 		if (m) return { verdict: "fail", detail: mismatchText(m) };
+		for (const [i, ev] of reply.events[who].entries()) {
+			const schema = isMap(ev) ? shape.events.get(ev.entry) : null;
+			const s = schema && ev.payload !== undefined && shapeMismatch(schema, ev.payload, `events.${who}[${i}].payload`, shape);
+			if (s) return { verdict: "fail", detail: s };
+		}
 	}
 	return null;
 }
