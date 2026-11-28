@@ -186,8 +186,13 @@ function checkEntries(cfg, root, opts) {
 		listed = parsed.entries;
 		//  fixed の契約に inbound の操作があるのに一覧が空なら、一覧を出すコマンドが入口を出せていない。
 		//  fixed でない契約の操作しか無い間は、入口をまだ置けない（E1）ので、0 行が正しい
-		if (!text.trim() && fixedOps.length)
-			errs.push(`E4  入口の一覧が 0 行（撤回されていない UC の fixed の契約に inbound の操作が ${fixedOps.length} 件ある。例: ${fixedOps[0].id}）。commands.list_entries のコマンドが、入口を標準出力に出しているかを確かめる`);
+		if (!text.trim() && fixedOps.length) {
+			//  一覧を渡さずに呼んだとき（端末でない標準入力が空）も、ここに来る。操作ごとの「入口が無い」（E2）を並べると、
+			//  実装に入口が 1 つも無いように読めるので、突き合わせはせず、一覧が届いていないことだけを伝える
+			const how = opts.from !== null ? `--from のファイル（${opts.from}）が空` : `標準入力から何も届いていない。このコマンドは一覧を自分では作らないので、${decl} | harness lint entries のように渡すか、--from <一覧を書き出したファイル> で渡す`;
+			errs.push(`E4  入口の一覧が 0 行（撤回されていない UC の fixed の契約に inbound の操作が ${fixedOps.length} 件ある。例: ${fixedOps[0].id}）。${how}。渡していて 0 行なら、commands.list_entries のコマンドが、入口を標準出力に出しているかを確かめる。一覧が無いので、入口と操作の突き合わせ（E1・E2）はしていない`);
+			listed = null;
+		}
 	}
 
 	if (listed !== null) {
