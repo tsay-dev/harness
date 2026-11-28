@@ -9,6 +9,7 @@
 //      2. lint spec                    仕様の文書の書式と状態の決まり
 //      3. lint refs                    仕様・コード・テストの ID の紐づき
 //         lint entry                   テストの入口が、本番と同じ組み立てを呼んでいるか
+//         lint comments                宣言した範囲のコードに、残してよいもの以外のコメントが無いか（ADR-0084）
 //         lint entries                 commands.list_entries がコマンドでないとき（未宣言・none・形の誤り）は、ここで読むだけの判定をする
 //                                      （none にできるのは、撤回されていない UC の fixed の契約に inbound の操作が無い間だけ）
 //      commands の宣言の検査（typecheck / lint / test / system は、コマンドか理由付きの none が必須）
@@ -21,7 +22,15 @@
 //         実行されなかったソースが無いか）→ commands.extra の各コマンド（書いた順）
 //    level full
 //      6. commands.system              シナリオテスト全件
+//    5〜6 の後
+//      7. rules の反例                  設定の rules の各項目の反例（counterexample.file）を、決まった場所（as）に一時的に置いて、
+//                                      check のコマンドをもう一度実行し、落ちることと、出力に反例の場所が出ることを確かめる（ADR-0083）。
+//                                      check のコマンドが通っていないとき、level が届かないときは、実行せずに skip として表示する
 //  1〜4 は全部実行して失敗を集める。5〜6 は、最初の失敗で止める（型が通らないのにテストを回しても意味がない）。
+//  読むだけの同梱の検査（lint config・lint spec・lint refs・lint entry・lint comments と、一覧を渡さない lint entries）は、
+//  同時に動かす（--jobs。既定は CPU の数）。結果は呼んだ順に並べるので、表示・失敗の一覧・終了コードは、1 つずつ実行したときと同じ。
+//  利用プロジェクトのコマンドと、その結果を読む検査（list_entries → lint entries、run cases、typecheck 以降、rules の反例）は、
+//  それまでに始めた検査が全部終わってから、1 つずつ実行する（ADR-0085）。
 //  level で実行しなかった検査は、skip として理由と一緒に返す（黙って省かない）。
 //
 //  monorepo（設定の git.units = { 単位名: ディレクトリ }）:
@@ -34,9 +43,9 @@
 //  制限時間を過ぎたコマンドは、プロセスグループごと止める（シェルの子として動くテストランナーを残さない）。
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { availableParallelism, tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { commandFile } from "./command-file.mjs";
 import { CONFIG_FILE, renamedConfigHint } from "./config.mjs";
 import { goalsRootOf } from "./spec-tree.mjs";
@@ -45,7 +54,7 @@ export const LEVELS = ["lint", "fast", "full"];
 export const COMMAND_KEYS = ["typecheck", "lint", "test", "system"];
 //  検査の並びが実行するコマンド。ファイルの場所は、コマンドの語から決まる（command-file.mjs）。
 //  検査の指紋にも入れる（コマンドのファイルが変われば、同じツリーでも結果が変わる。共有の処理 _shared/*.mjs は、指紋を作る側が足す）
-export const SUITE_COMMANDS = ["lint config", "lint spec", "lint refs", "lint entry", "lint entries", "lint coverage", "run cases"];
+export const SUITE_COMMANDS = ["lint config", "lint spec", "lint refs", "lint entry", "lint comments", "lint entries", "lint coverage", "run cases"];
 export const suiteCommandFiles = (toolsDir) => SUITE_COMMANDS.map((c) => commandFile(toolsDir, c.split(" ")));
 
 const MAX_OUTPUT = 8 * 1024 * 1024; //  1 つの検査の出力のうち、覚えておく末尾の量
@@ -115,12 +124,28 @@ function readCommands(cfg, testsDeclared) {
 	return { keys, extra, extraError };
 }
 
+//  rules のうち、反例を実行で確かめられる形の項目: [{ name, check, file, as, expect }]。形の誤りは lint config（K2）が報告するので、ここでは読める分だけ使う
+const isText = (v) => typeof v === "string" && v.trim() !== "";
+function readRules(cfg) {
+	if (!isMap(cfg.rules)) return [];
+	const out = [];
+	for (const [name, r] of Object.entries(cfg.rules)) {
+		const ce = isMap(r) ? r.counterexample : null;
+		if (!isMap(ce) || !isText(r.check) || !isText(ce.file) || !isText(ce.as)) continue;
+		out.push({ name, check: r.check, file: ce.file, as: ce.as, expect: isText(ce.expect) ? ce.expect : null });
+	}
+	return out;
+}
+const outsideOf = (root, p) => {
+	const r = relative(root, p);
+	return r === "" || r === ".." || r.startsWith(`..${sep}`) || isAbsolute(r);
+};
+
 //  ---- 検査の実行 ------------------------------------------------------------
 
-//  実行中のコマンド（プロセスグループの先頭）。止められたら、これを止めてから自分も止まる
-let current = null;
-//  実行中のコマンドを打ち切る関数（コマンド自身が終わっているのに、孫が出力の口を握って戻らないときに使う）
-let currentAbort = null;
+//  実行中のコマンド（プロセスグループの先頭）と、その打ち切りの関数（コマンド自身が終わっているのに、孫が出力の口を握って戻らないときに使う）。
+//  読むだけの同梱の検査は同時に複数動くので、全部を覚えておく。止められたら、これを全部止めてから自分も止まる
+const running = new Map(); //  child -> abort
 const killTree = (child) => {
 	try {
 		if (posix && child.pid) process.kill(-child.pid, "SIGKILL");
@@ -135,12 +160,14 @@ const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
 let stopBy = null;
 const onStop = (sig) => {
 	stopBy ??= sig;
-	if (current) {
-		killTree(current);
-		currentAbort?.();
+	if (running.size) {
+		for (const [child, abort] of [...running]) {
+			killTree(child);
+			abort();
+		}
 	} else stopSelf();
 };
-//  検査の途中で作った一時フォルダ。止められたときは finally に戻らないので、ここから消す
+//  検査の途中で作った一時フォルダと、プロジェクトの中に一時的に置いた反例。止められたときは finally に戻らないので、ここから消す
 const tempDirs = new Set();
 function stopSelf() {
 	for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
@@ -161,7 +188,6 @@ function runStep(name, cmd, cwd, timeoutSec) {
 		let output = "";
 		let timedOut = false;
 		const child = spawn(cmd, { cwd, shell: true, stdio: ["ignore", "pipe", "pipe"], detached: posix });
-		current = child;
 		const keep = (chunk) => {
 			output += chunk;
 			if (output.length > MAX_OUTPUT * 2) output = output.slice(-MAX_OUTPUT);
@@ -184,9 +210,11 @@ function runStep(name, cmd, cwd, timeoutSec) {
 			if (finished) return;
 			finished = true;
 			clearTimeout(timer);
-			current = null;
-			currentAbort = null;
-			if (stopBy) return stopSelf(); //  止められた。続きを実行しない
+			running.delete(child);
+			if (stopBy) {
+				if (running.size === 0) stopSelf(); //  止められた。続きを実行しない（同時に動いているものが全部終わってから）
+				return;
+			}
 			if (spawnError) output += `\n${spawnError.message}`;
 			done({ name: timedOut ? `timeout:${name}` : name, ok: !timedOut && !spawnError && code === 0, code, signal, timedOut, output });
 		};
@@ -203,12 +231,32 @@ function runStep(name, cmd, cwd, timeoutSec) {
 			child.stderr.destroy();
 			finish(exited.code, exited.signal);
 		};
-		currentAbort = abort;
+		running.set(child, abort);
 		child.on("exit", (code, signal) => {
 			exited = { code, signal };
 			if (timedOut || stopBy) abort();
 		});
 	});
+}
+
+//  同時に動かす数を limit までに抑えて実行する関数を作る。止められた後は、待っている検査を始めない
+//  （止められた検査は結果を返さないので、次を始める処理に進まない）
+function poolOf(limit) {
+	let active = 0;
+	const waiting = [];
+	return (start) =>
+		new Promise((done) => {
+			const go = () => {
+				active++;
+				start().then((r) => {
+					active--;
+					waiting.shift()?.();
+					done(r);
+				});
+			};
+			if (active < limit) go();
+			else waiting.push(go);
+		});
 }
 
 //  実行せずに失敗にする項目（設定の誤り・欠落）
@@ -221,7 +269,7 @@ export const tailLines = (text, n) => {
 
 //  検査を実行する。
 //    root: プロジェクトのルート / configPath: ルートの設定 / loaded: readConfig(configPath) の結果
-//    opts: { docs, timeout, level, only: [unit の名前], ignoreLegacyLayout: 旧レイアウトが残っていても続ける（lint spec へ渡す。移行中だけ） }
+//    opts: { docs, timeout, level, jobs: 読むだけの検査を同時に動かす数（省略すると CPU の数）, only: [unit の名前], ignoreLegacyLayout: 旧レイアウトが残っていても続ける（lint spec へ渡す。移行中だけ） }
 //  戻り: { failures, skipped, notes, ran, outputs }
 export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 	const q = (p) => `"${p.replace(/"/g, '\\"')}"`;
@@ -233,23 +281,40 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 	//  実行した検査の出力（通ったものも）。verify --verbose が、警告などを CI のログに出すのに使う
 	const outputs = [];
 	let ran = 0;
-	const run = async (name, cmd, cwd = root) => {
-		ran++;
-		const r = await runStep(name, cmd, cwd, opts.timeout);
+	//  読むだけの同梱の検査（readOnly）は待たずに始め、opts.jobs（既定は CPU の数）まで同時に動かす。結果は、呼んだ順に failures と outputs へ入れる
+	//  （表示と終了コードを、1 つずつ実行したときと同じにする）。利用プロジェクトのコマンドは、それまでに始めた検査が
+	//  全部終わってから 1 つずつ実行する（コマンドが書き換えたファイルを、後の検査が読む順序を変えない）
+	const pooled = poolOf(Number.isInteger(opts.jobs) && opts.jobs > 0 ? opts.jobs : Math.max(1, availableParallelism()));
+	const queue = []; //  呼んだ順の、結果を入れる関数の Promise
+	const settle = async () => {
+		while (queue.length) (await queue.shift())();
+	};
+	const record = (r) => {
 		outputs.push({ name: r.name, ok: r.ok, output: r.output });
 		if (!r.ok) failures.push(r);
+	};
+	const run = async (name, cmd, cwd = root, readOnly = false) => {
+		ran++;
+		if (readOnly) {
+			queue.push(pooled(() => runStep(name, cmd, cwd, opts.timeout)).then((r) => () => record(r)));
+			return;
+		}
+		await settle();
+		const r = await runStep(name, cmd, cwd, opts.timeout);
+		record(r);
 		return r.ok;
 	};
 	const fail = (name, output) => {
 		ran++;
-		failures.push(configFailure(name, output));
+		const f = configFailure(name, output);
+		queue.push(Promise.resolve(() => failures.push(f)));
 	};
 	const skip = (name, why) => {
 		skipped.push(name);
 		notes.push(`[verify] skip: ${why}`);
 	};
 	const tool = (command) => q(commandFile(toolsDir, command.split(" ")));
-	const specLint = (label, docsDir) => run(`lint spec${label}`, `node ${tool("lint spec")} --docs ${q(docsDir)}${opts.ignoreLegacyLayout ? " --ignore-legacy-layout" : ""}`);
+	const specLint = (label, docsDir) => run(`lint spec${label}`, `node ${tool("lint spec")} --docs ${q(docsDir)}${opts.ignoreLegacyLayout ? " --ignore-legacy-layout" : ""}`, root, true);
 
 	const { cfg } = loaded;
 	if (loaded.missing) {
@@ -259,16 +324,18 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 			"lint refs",
 			`${CONFIG_FILE} が無い。紐づきの検査は省略できない（ADR-0056）。templates/develop/${CONFIG_FILE} から置き、対象が無い範囲は { "none": "<理由>" } と宣言する${renamedConfigHint(configPath)}`,
 		);
+		await settle();
 		return { failures, skipped, notes, ran, outputs };
 	}
 	if (loaded.error) {
 		await specLint("", resolve(root, opts.docs));
 		fail("config", `${loaded.error}。${CONFIG_FILE} を直す（検査の範囲とコマンドを読めないので、紐づきの検査と commands を実行できない）`);
+		await settle();
 		return { failures, skipped, notes, ran, outputs };
 	}
 
 	//  1. 設定の形（unit の設定も lint config が読む）
-	await run("lint config", `node ${tool("lint config")} --config ${q(configPath)}`);
+	run("lint config", `node ${tool("lint config")} --config ${q(configPath)}`, root, true);
 
 	//  2〜4 を 1 組の docs / 設定に対して実行する（失敗を集める）
 	const checkDocs = async (label, unitRoot, docsDir, cfgPath, unitCfg) => {
@@ -280,13 +347,14 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 			return;
 		}
 		await specLint(label, docsDir);
-		await run(`lint refs${label}`, `node ${tool("lint refs")} --root ${q(unitRoot)} --config ${q(cfgPath)}`);
-		await run(`entry${label}`, `node ${tool("lint entry")} --root ${q(unitRoot)} --config ${q(cfgPath)}`);
+		run(`lint refs${label}`, `node ${tool("lint refs")} --root ${q(unitRoot)} --config ${q(cfgPath)}`, root, true);
+		run(`entry${label}`, `node ${tool("lint entry")} --root ${q(unitRoot)} --config ${q(cfgPath)}`, root, true);
+		run(`comments${label}`, `node ${tool("lint comments")} --root ${q(unitRoot)} --config ${q(cfgPath)}`, root, true);
 		//  入口の一覧と契約の突き合わせ。一覧を出すコマンドは利用プロジェクトのものなので、level fast 以上でだけ実行する。
 		//  コマンドでない宣言（未宣言・none・形の誤り）は、lint entries が読むだけで判定できるので、level によらず渡す
 		const entriesCheck = `node ${tool("lint entries")} --root ${q(unitRoot)} --config ${q(cfgPath)}`;
 		const listCmd = isMap(unitCfg.commands) ? unitCfg.commands.list_entries : undefined;
-		if (typeof listCmd !== "string" || !listCmd.trim()) await run(`entries${label}`, entriesCheck);
+		if (typeof listCmd !== "string" || !listCmd.trim()) run(`entries${label}`, entriesCheck, root, true);
 		else if (level < 1) skip(`entries${label}`, `entries${label}（--level lint では、入口の一覧を出すコマンド commands.list_entries を実行しない）`);
 		else {
 			//  一覧は標準出力だけを受け取る（標準エラーは、失敗したときの表示に残す）。置き場はプロジェクトの外（ツリーを変えない）
@@ -323,6 +391,7 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 		if (extraError) steps.push({ key: "extra", name: `extra${label}`, decl: { error: extraError }, need: 1 });
 		for (const x of extra) steps.push({ key: `extra.${x.name}`, name: `extra.${x.name}${label}`, decl: { cmd: x.cmd }, need: 1 });
 		steps.push({ key: "system", name: `system${label}`, decl: keys.system, need: 2 });
+		const passed = new Set(); //  実行して通ったコマンドのキー
 		for (const s of steps) {
 			if (s.decl.error) break; //  順序に意味がある（前提が欠けたまま後続を実行しない）
 			//  実行の記録の検査は test の直後にだけ実行する。宣言しているのに test を実行しないときは、その旨を表示する
@@ -343,7 +412,89 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 			//  （ファイルの時刻の粒度の分だけ、2 秒さかのぼる）
 			const since = Date.now() - 2000;
 			if (!(await run(s.name, s.decl.cmd, cwd))) break;
+			passed.add(s.key);
 			if (s.key === "test" && !(await run(`coverage${label}`, `node ${tool("lint coverage")} --root ${q(cwd)} --config ${q(cfgPath)} --since ${since}`))) break;
+		}
+		await probeRules(label, cwd, unitCfg, keys, passed);
+	};
+
+	//  7. rules の反例。check のコマンドごとに、反例をまとめて置いて 1 回実行する。出力に場所が出なかった反例
+	//  （最初の違反で止まるコマンドなど）だけ、1 つずつ置いて実行し直す
+	const probeRules = async (label, cwd, unitCfg, keys, passed) => {
+		const byCheck = new Map();
+		for (const r of readRules(unitCfg)) byCheck.set(r.check, [...(byCheck.get(r.check) ?? []), r]);
+		for (const [check, rules] of byCheck) {
+			const decl = keys[check];
+			if (!decl || !decl.cmd) continue; //  check がコマンドでない（lint config の K2 が報告する）
+			const names = rules.map((r) => `rules.${r.name}${label}`).join("、");
+			if (level < (check === "system" ? 2 : 1)) {
+				skip(`rules:${check}${label}`, `${names} の反例（--level ${LEVELS[level]} では commands.${check} を実行しない）`);
+				continue;
+			}
+			if (!passed.has(check)) {
+				skip(`rules:${check}${label}`, `${names} の反例（commands.${check}${label} が通っていないので、反例を落とすかを確かめられない）`);
+				continue;
+			}
+			let pending = rules;
+			const verdict = new Map(); //  rule → 落とさなかった理由（最後の実行のもの）
+			for (const group of rules.length > 1 ? [rules, ...rules.map((r) => [r])] : [rules]) {
+				const batch = group.filter((r) => pending.includes(r));
+				if (!batch.length) continue;
+				const placed = [];
+				let placeError = null;
+				try {
+					for (const r of batch) {
+						const src = resolve(cwd, r.file);
+						const dst = resolve(cwd, r.as);
+						if (outsideOf(cwd, src) || outsideOf(cwd, dst)) placeError = `rules.${r.name}: 反例の file と as は、設定ファイルがあるディレクトリの中に書く`;
+						else if (!existsSync(src)) placeError = `rules.${r.name}: 反例のファイルが無い: ${r.file}`;
+						else if (existsSync(dst)) placeError = `rules.${r.name}: 反例を置く場所に、すでにファイルがある: ${r.as}（ふだんは無い場所を書く。前の実行が残したものなら消す）`;
+						if (placeError) break;
+						const made = mkdirSync(dirname(dst), { recursive: true }); //  作ったフォルダのうち、いちばん上のもの
+						for (const p of [dst, made]) if (p) (placed.push(p), tempDirs.add(p));
+						copyFileSync(src, dst);
+					}
+					if (placeError) {
+						fail(`rules:${check}${label}`, placeError);
+						pending = [];
+						break;
+					}
+					ran++;
+					await settle();
+					const res = await runStep(`rules:${check}${label}`, decl.cmd, cwd, opts.timeout);
+					const text = res.output.replace(/\\/g, "/");
+					for (const r of batch) {
+						const where = r.as.replace(/\\/g, "/").replace(/^\.\//, "");
+						const why = res.timedOut
+							? `commands.${check} が制限時間を過ぎた`
+							: res.ok
+								? `反例を置いても commands.${check} が通った。このコマンドは、この決めごとを確かめていない`
+								: !text.includes(where)
+									? `commands.${check} は落ちたが、出力に反例の場所 ${where} が出ていない（反例ではなく、別の理由で落ちている）`
+									: r.expect && !res.output.includes(r.expect)
+										? `commands.${check} は反例を落としたが、出力に expect の文字「${r.expect}」が出ていない（別の決めごとで落ちている）`
+										: null;
+						if (why === null) {
+							pending = pending.filter((x) => x !== r);
+							verdict.delete(r);
+							outputs.push({ name: `rules.${r.name}${label}`, ok: true, output: `反例 ${r.file} を ${where} に置くと、commands.${check} が落とす` });
+						} else verdict.set(r, { why, output: res.output });
+					}
+				} finally {
+					for (const p of placed.reverse()) {
+						rmSync(p, { recursive: true, force: true });
+						tempDirs.delete(p);
+					}
+				}
+			}
+			await settle();
+			for (const r of pending) {
+				const v = verdict.get(r);
+				if (!v) continue;
+				const out = `rules.${r.name}: ${v.why}（反例 ${r.file} を ${r.as} に置いて実行した）\n${tailLines(v.output, 30).join("\n")}`;
+				outputs.push({ name: `rules.${r.name}${label}`, ok: false, output: out });
+				failures.push(configFailure(`rules.${r.name}${label}`, out));
+			}
 		}
 	};
 
@@ -353,6 +504,7 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 		if (only.length) fail("config", `--unit は、設定に git.units を宣言したプロジェクトでだけ使える（指定: ${only.join(", ")}）`);
 		await checkDocs("", root, resolve(root, opts.docs), configPath, cfg);
 		await runCommands("", root, cfg, configPath);
+		await settle();
 		return { failures, skipped, notes, ran, outputs };
 	}
 
@@ -390,5 +542,6 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 		if (only.length) notes.push("[verify] --unit を指定したので、ルートの commands は実行しない");
 		else await runCommands("", root, cfg, configPath);
 	}
+	await settle();
 	return { failures, skipped, notes, ran, outputs };
 }

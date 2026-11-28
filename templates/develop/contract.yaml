@@ -59,7 +59,8 @@ operations:
           minLength: 1
           maxLength: 255
           # description は通信制約だけの短い注記（業務の意味と規則は仕様に置く）
-    response:
+    response:                # run cases は、実際の応答をこの形と照合する。properties を書いた object は閉じていて、
+                             # ここに無い項目が返れば失敗（余分を認める object にだけ additionalProperties: true と書く。ADR-0081）
       type: object
       required: [id, status]
       properties:
@@ -157,7 +158,8 @@ operations:
 #
 #  持続する接続のメッセージ — 送るメッセージ（outbound）と届くイベント（inbound）を別の操作として書く。
 #  誰に届くかは、契約の最上位 observers:（名前: 1 行の説明）に宣言した観測者と、予約語 self（例の主体の接続）で名指す。
-#  例の events: は観測者ごとに届くイベントを順に列挙する。run cases は種別・件数・順序の一致と payload の部分集合で照合する。
+#  例の events: は観測者ごとに届くイベントを順に列挙する。run cases は種別・件数・順序の一致と payload の部分集合で照合し、
+#  届いた payload をそのイベントの操作の request の形とも照合する（契約に無い項目を持つ payload は失敗）。
 #  書いた観測者の [] は「届かない」の宣言で、書いていない観測者は照合しない。fixed の stream の例は events: を省略できない。
 #  届くイベントの形は request: に書く（push と同じ）。response: と errors: は持たない。
 #  操作によらず届くイベント（時間経過、失効など）は、そのイベント自身の例（events: だけ）に書き、アダプターが状況を作る。

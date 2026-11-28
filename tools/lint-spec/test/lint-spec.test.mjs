@@ -552,6 +552,16 @@ test("契約: inbound の http の操作の wire.path と wire.method は、空�
 	assert.match(validate({ contract: httpContract({ path: "~" }) }).out, /operations\.doThing: wire\.path が無い/);
 });
 
+test("契約: 最上位がキーと値の並びでない契約は、例外で落ちずに err にし、ほかの違反も報告する", () => {
+	for (const body of ["x\n", "5\n", "- a\n"]) {
+		const r = validate({ contract: body });
+		assert.equal(r.status, 1, r.out);
+		assert.match(r.out, /contract\.yaml: 契約の最上位が、キーと値の並びでない/);
+		assert.doesNotMatch(r.out, /TypeError/);
+		assert.match(r.out, /lint spec: 1 件の違反/);
+	}
+});
+
 test("契約: wire.path の形は解釈しない（どんな書き方でも通る）。outbound の操作は、空でない文字列の検査もしない", () => {
 	for (const path of ["/things/{id}", "/things/:id", "/files/{name}.json", "/v1/items/{id}:cancel", "/odata/$metadata", "/docs/[[...slug]]", "/a?x=1", "items/{id}", "/assets/*"]) {
 		const r = validate({ contract: httpContract({ path: JSON.stringify(path) }) });

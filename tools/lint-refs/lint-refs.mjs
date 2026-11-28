@@ -105,11 +105,13 @@ import {
 	textOf,
 	usage,
 	useCommandName,
+	useReadCache,
 	overviewKpis,
 } from "../_shared/refs.mjs";
 
 const NAME = "lint refs";
 useCommandName(NAME);
+useReadCache();
 
 //  ---- 検査本体 ---------------------------------------------------------------
 
@@ -277,6 +279,12 @@ function runChecks(cfg, { asActive = false } = {}) {
 	}
 
 	//  C17: active な UC の表（状態 × イベント表と例外系の走査）とその UC の REQ が 1 対 1 に対応する（R-404）
+	const reqsOfUc = new Map(); //  uc -> [[rid, rq]]（Object.entries の順）
+	for (const e of Object.entries(corpus.reqs)) {
+		const k = e[1].uc;
+		if (!reqsOfUc.has(k)) reqsOfUc.set(k, []);
+		reqsOfUc.get(k).push(e);
+	}
 	for (const uid of activeUcs) {
 		const cells = idsIn(tableSections(textOf(corpus.ucs[uid])), reqRe);
 		for (const rid of cells) {
@@ -285,7 +293,7 @@ function runChecks(cfg, { asActive = false } = {}) {
 			else if (rq.uc !== uid) fail("C17", `${uid} の表が ${rq.uc} の ${rid} を指している`);
 			else if (rq.status === "withdrawn") fail("C17", `${uid} の表が撤回済みの ${rid} を指している（セルを別の REQ か「不可: 理由」にする）`);
 		}
-		const own = Object.entries(corpus.reqs).filter(([, rq]) => rq.uc === uid && rq.status !== "withdrawn");
+		const own = (reqsOfUc.get(uid) ?? []).filter(([, rq]) => rq.status !== "withdrawn");
 		for (const [rid] of own.sort()) if (!cells.includes(rid)) fail("C17", `${rid} が ${uid} の表のどのセルからも導出されていない`);
 		if (!own.length) fail("C17", `${uid} (active) に REQ が 1 件も無い（表のセルから REQ を導出する）`);
 	}
@@ -472,13 +480,24 @@ function runChecks(cfg, { asActive = false } = {}) {
 			(system ? ` / シナリオテスト: ${system.units.length}（保留 ${count(system.units, (u) => u.pending)}）` : ""),
 	);
 	if (asActive) lines.push("  --as-active: draft の文書を active とみなして判定した");
+	const groupBy = (ids, key) => {
+		const m = new Map();
+		for (const id of ids) {
+			const k = key(id);
+			if (!m.has(k)) m.set(k, []);
+			m.get(k).push(id);
+		}
+		return m;
+	};
+	const ucsByGoalDir = groupBy(Object.keys(corpus.ucs).sort(), (u) => corpus.ucs[u].goalDir);
+	const reqsByDir = groupBy(Object.keys(corpus.reqs).sort(), (r) => corpus.reqs[r].dir);
 	for (const goal of Object.keys(corpus.goals).sort()) {
 		const g = corpus.goals[goal];
 		lines.push("-".repeat(68), ` ${goal} [${g.status}] (${g.dir ? `${basename(g.dir)}/` : "フォルダなし"})`);
-		for (const uid of Object.keys(corpus.ucs).sort().filter((u) => corpus.ucs[u].goalDir === g.dir)) {
+		for (const uid of ucsByGoalDir.get(g.dir) ?? []) {
 			const u = corpus.ucs[uid];
 			lines.push(`  ${uid} (${basename(u.dir)}/)${u.phase ? `  [${u.phase}]` : ""}${system ? `  scenario:${scenarios[uid]?.live.join(", ") || "-"}` : ""}`);
-			for (const req of Object.keys(corpus.reqs).sort().filter((r) => corpus.reqs[r].dir === u.dir)) {
+			for (const req of reqsByDir.get(u.dir) ?? []) {
 				const info = corpus.reqs[req];
 				lines.push(`    ${req}  [${info.status}]`);
 				for (const k of info.classes) {

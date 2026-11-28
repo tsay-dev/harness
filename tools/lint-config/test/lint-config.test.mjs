@@ -16,12 +16,14 @@ after(() => TEMP.forEach((d) => rmSync(d, { recursive: true, force: true })));
 //  形の正しい最小の設定。change で書き換える
 const base = () => ({
 	commands: { typecheck: "tsc", lint: "eslint .", test: "vitest run", system: { none: "まだ無い" } },
-	rules: { layers: { source: "eslint.config.mjs", check: "lint" } },
+	rules: { layers: { source: "eslint.config.mjs", check: "lint", counterexample: { file: "counterexamples/layers.ts.txt", as: "src/usecase/__layers.ts" } } },
 	conventions: [{ rule: "機能をまたぐ判断は relationships に置く", unchecked_because: "依存の向きでは表せない" }],
 	exceptions: [{ what: "tests/support/a.ts だけが DB の偽物を直接操作してよい", approved: "2026-10-15" }],
 });
 
+const CE = { "counterexamples/layers.ts.txt": "" };
 function project(cfg, files = { "eslint.config.mjs": "" }) {
+	files = { ...CE, ...files };
 	const d = mkdtempSync(join(tmpdir(), "lint-config-"));
 	TEMP.push(d);
 	if (cfg !== null) writeFileSync(join(d, "harness.config.json"), typeof cfg === "string" ? cfg : JSON.stringify(cfg));
@@ -74,6 +76,14 @@ const BAD = [
 	["K2", "check が none の宣言を指す", (c) => (c.rules.layers.check = "system"), /commands\.system は none（まだ無い）.*conventions に書く/],
 	["K2", "check が無い", (c) => delete c.rules.layers.check, /rules\.layers\.check が無い/],
 	["K2", "rules の項目に知らないキー", (c) => (c.rules.layers.note = "x"), /rules\.layers に知らないキー「note」/],
+	["K2", "反例（counterexample）が無い", (c) => delete c.rules.layers.counterexample, /rules\.layers\.counterexample が無い（決めごとに違反するファイル file と、それを置く場所 as を書く[^]*反例を書けない決めごとは conventions に書く/],
+	["K2", "反例がオブジェクトでない", (c) => (c.rules.layers.counterexample = "counterexamples/layers.ts.txt"), /counterexample は \{ "file": <反例のファイル>, "as": <置く場所> \} で書く/],
+	["K2", "反例のファイルが無い", (c) => (c.rules.layers.counterexample.file = "無い.txt"), /counterexample\.file のファイルが無い: 無い\.txt/],
+	["K2", "反例を置く場所が無い", (c) => delete c.rules.layers.counterexample.as, /rules\.layers\.counterexample\.as が無い/],
+	["K2", "反例を置く場所に、すでにファイルがある", (c) => (c.rules.layers.counterexample.as = "eslint.config.mjs"), /counterexample\.as の場所に、すでにファイルがある: eslint\.config\.mjs/],
+	["K2", "反例を置く場所が外を指す", (c) => (c.rules.layers.counterexample.as = "../x.ts"), /counterexample\.as は、設定ファイルがあるディレクトリの中を相対パスで書く/],
+	["K2", "反例の expect が複数行", (c) => (c.rules.layers.counterexample.expect = "a\nb"), /counterexample\.expect は 1 行の文字列で書く/],
+	["K2", "反例に知らないキー", (c) => (c.rules.layers.counterexample.path = "x"), /counterexample に知らないキー「path」/],
 	["K2", "source が絶対パス", (c) => (c.rules.layers.source = "/etc/hostname"), /設定ファイルがあるディレクトリの中のファイルを相対パスで書く/],
 	["K2", "source が外を指す", (c) => (c.rules.layers.source = "../x.mjs"), /設定ファイルがあるディレクトリの中のファイルを相対パスで書く/],
 	["K2", "check が説明の欄を指す", (c) => ((c.commands._comment = "説明"), (c.rules.layers.check = "_comment")), /「_comment」は、決めごとを確かめるコマンドではない/],
@@ -119,7 +129,7 @@ test("古い名前のファイルだけがあるときは、改名の案内を�
 
 test("monorepo では unit の設定も検査し、source は unit のディレクトリから探す", () => {
 	const unit = change(() => {});
-	const d = project({ git: { units: { api: "apps/api", web: "apps/web", bad: 1 } } }, { "apps/api/harness.config.json": JSON.stringify(unit), "apps/api/eslint.config.mjs": "" });
+	const d = project({ git: { units: { api: "apps/api", web: "apps/web", bad: 1 } } }, { "apps/api/harness.config.json": JSON.stringify(unit), "apps/api/eslint.config.mjs": "", "apps/api/counterexamples/layers.ts.txt": "" });
 	const ok = run(d);
 	assert.equal(ok.status, 0, ok.stdout + ok.stderr);
 	assert.match(ok.stdout, /unit api（apps\/api\/harness\.config\.json）/);
@@ -152,7 +162,7 @@ test("各コマンドが設定の最上位から読むキーは、すべて K1 �
 });
 
 test("--config で別の場所を指しても、source は設定ファイルがあるディレクトリから探す", () => {
-	const d = project(null, { "x/c.json": JSON.stringify(base()), "x/eslint.config.mjs": "" });
+	const d = project(null, { "x/c.json": JSON.stringify(base()), "x/eslint.config.mjs": "", "x/counterexamples/layers.ts.txt": "" });
 	const r = spawnSync(process.execPath, [TOOL, "--config", "x/c.json"], { encoding: "utf8", input: "", cwd: d });
 	assert.equal(r.status, 0, r.stdout + r.stderr);
 });

@@ -12,8 +12,10 @@
 //  検査項目:
 //    K1  最上位のキーは、ひな形（templates/develop/harness.config.json）にあるものと、ひな形に値を置けない任意のキー
 //        （tools/_shared/config.mjs の OPTIONAL_TOP_KEYS）だけ（名前の打ち間違いを通さない）
-//    K2  rules は { <名前>: { "source": <ファイル>, "check": <commands のキー> } }。source は設定ファイルがあるディレクトリの中の実在するファイル、
-//        check は commands にコマンドとして宣言されたキー（none の宣言や未宣言は不可。確かめる手段が無いなら conventions に書く）
+//    K2  rules は { <名前>: { "source": <ファイル>, "check": <commands のキー>, "counterexample": { "file", "as", "expect"? } } }。
+//        source は設定ファイルがあるディレクトリの中の実在するファイル、
+//        check は commands にコマンドとして宣言されたキー（none の宣言や未宣言は不可。確かめる手段が無いなら conventions に書く）。
+//        counterexample は、決めごとに違反するファイル（file）と、検査のときだけそれを置く場所（as。ふだんは無い場所）。省略できない（ADR-0083）
 //    K3  conventions は [{ "rule": <1 文>, "unchecked_because": <機械で確かめていない理由> }]。同じ rule を 2 回書かない
 //    K4  exceptions は [{ "what": <何を認めたか>, "approved": "YYYY-MM-DD" }]。approved は実在する日付で、先の日付は不可
 //        （時差があるので、明日の日付までは通す）
@@ -110,7 +112,26 @@ function lint(cfg, root, allowed) {
 					err("K2", `rules.${name} はオブジェクトで書く（{ source, check }）`);
 					continue;
 				}
-				for (const k of Object.keys(r)) if (k !== "source" && k !== "check") err("K2", `rules.${name} に知らないキー「${k}」がある（source と check だけ）`);
+				for (const k of Object.keys(r)) if (!["source", "check", "counterexample"].includes(k)) err("K2", `rules.${name} に知らないキー「${k}」がある（source・check・counterexample だけ）`);
+				//  反例: 決めごとに違反するファイルと、それを置く場所。完了の判定が、置いた反例を check のコマンドが落とすことを実行で確かめる（ADR-0083）
+				const ce = r.counterexample;
+				if (ce === undefined)
+					err("K2", `rules.${name}.counterexample が無い（決めごとに違反するファイル file と、それを置く場所 as を書く。check のコマンドが反例を落とすことを、完了の判定が実行で確かめる。反例を書けない決めごとは conventions に書く）`);
+				else if (!isMap(ce)) err("K2", `rules.${name}.counterexample は { "file": <反例のファイル>, "as": <置く場所> } で書く`);
+				else {
+					for (const k of Object.keys(ce)) if (!["file", "as", "expect"].includes(k)) err("K2", `rules.${name}.counterexample に知らないキー「${k}」がある（file・as・expect だけ）`);
+					const inside = (key) => {
+						if (!isText(ce[key])) return err("K2", `rules.${name}.counterexample.${key} が無い`), null;
+						const p = resolve(root, ce[key]);
+						if (isAbsolute(ce[key]) || outside(root, p)) return err("K2", `rules.${name}.counterexample.${key} は、設定ファイルがあるディレクトリの中を相対パスで書く: ${ce[key]}`), null;
+						return p;
+					};
+					const file = inside("file");
+					const as = inside("as");
+					if (file && (!existsSync(file) || !statSync(file).isFile())) err("K2", `rules.${name}.counterexample.file のファイルが無い: ${ce.file}`);
+					if (as && existsSync(as)) err("K2", `rules.${name}.counterexample.as の場所に、すでにファイルがある: ${ce.as}（反例は、検査のときだけ置く。ふだんは無い場所を書く）`);
+					if (ce.expect !== undefined && !oneLine(ce.expect)) err("K2", `rules.${name}.counterexample.expect は 1 行の文字列で書く（check のコマンドの出力に現れるはずの文字。規則の名前など）`);
+				}
 				if (!isText(r.source)) err("K2", `rules.${name}.source が無い（決めごとの正本のファイルを書く）`);
 				else {
 					const p = resolve(root, r.source);

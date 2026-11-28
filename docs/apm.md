@@ -66,6 +66,7 @@ node .harness/bin/harness.mjs lint config        # 設定（harness.config.json�
 node .harness/bin/harness.mjs lint spec          # 仕様の文書の書式と状態の決まり
 node .harness/bin/harness.mjs lint refs          # 仕様・コード・テストの ID の紐づき
 node .harness/bin/harness.mjs lint entry         # テストの入口が、本番と同じ組み立てを呼んでいるか
+node .harness/bin/harness.mjs lint comments      # 宣言した範囲のコードに、残してよいもの以外のコメントが無いか（設定の comments）
 node .harness/bin/harness.mjs lint coverage      # テストの実行の記録から、どのテストからも実行されなかったソースと関数を洗い出す
 node .harness/bin/harness.mjs lint entries --from <一覧>  # アプリの入口の一覧を契約と突き合わせる（一覧は commands.list_entries が出す）
 node .harness/bin/harness.mjs lint git branch    # harness.config.json に git を宣言したホストのみ実行される

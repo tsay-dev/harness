@@ -1,7 +1,14 @@
 //  依存ゼロの最小 glob（`**` / `*` / `?` と、先頭の `!` による除外）。lint refs / lint coverage / guard が共有する。
 //  パスはリポジトリ直下からの相対パス（区切りは `/`）で比べる。
 
+//  同じ glob を何度も変換しない（g フラグを付けないので、test は状態を持たない）
+const compiled = new Map();
 export function globToRegExp(glob) {
+	let hit = compiled.get(glob);
+	if (!hit) compiled.set(glob, (hit = toRegExp(glob)));
+	return hit;
+}
+function toRegExp(glob) {
 	let re = "";
 	for (let i = 0; i < glob.length; i++) {
 		const c = glob[i];

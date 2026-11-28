@@ -70,7 +70,7 @@ E3 は欠番（契約に書かない入口の宣言の検査だった。その�
 - **比べられない操作**: inbound の http の操作の `wire.method`・`wire.path` と、deeplink / push / stream の操作の `entry` は、空でない文字列でなければ比べられない（空白だけは空とみなす。数や真偽値は文字列でない）。`harness lint spec` が draft の段階から違反にし、lint entries も黙って捨てずに E4 で報告する。2 つは同じ判定（`tools/_shared/contract-vocab.mjs`）を使う。撤回済みの UC の契約は、lint entries は対象にしない（lint spec は、http の 2 項目を対象にしない）。
 - **どの契約を読むか**: 仕様の木の根（設定の `docs.goals_dir`）の直下のゴールのフォルダと、その直下の UC のフォルダの `contract.yaml`。根の決め方とフォルダの数え方は、lint spec・lint refs・guard・run cases と同じもの（`tools/_shared/spec-tree.mjs`）を使う。ゴールの階層でも UC の階層でも、`.` や `_` で始まるフォルダの契約は読まない。`docs.goals_dir` が `<docs>/goals` と別の場所を指していれば、lint spec・run cases・完了の判定が設定の誤りとして止まる。lint spec が検査しない場所に置いた契約を、突き合わせ先に数えない。
 - **E2**（契約 → 一覧）: 撤回されていない UC の、`x-status: fixed` の契約の、`owned: true` かつ `direction: inbound` の操作。draft の契約の操作は、入口を求めない。
-- **none と 0 行の一覧**: `commands.list_entries` を `{ "none": "<理由>" }` にできるのは、撤回されていない UC の fixed の契約に inbound の操作が 1 つも無い間だけ。一覧が 0 行で通る条件も同じである。fixed の契約に inbound の操作があるのに、none にしているか、一覧が 0 行なら、E4 の違反にする。inbound の操作が draft の契約にしか無い間は、none でも 0 行でも通る。none の間は一覧を読まないので、その間に置いた入口は見ない。
+- **none と 0 行の一覧**: `commands.list_entries` を `{ "none": "<理由>" }` にできるのは、撤回されていない UC の fixed の契約に inbound の操作が 1 つも無い間だけ。一覧が 0 行で通る条件も同じである。fixed の契約に inbound の操作があるのに、none にしているか、一覧が 0 行なら、E4 の違反にする。inbound の操作が draft の契約にしか無い間は、none でも 0 行でも通る。none の間は一覧を読まないので、その間に置いた入口は見ない。一覧が 0 行で違反にしたときは、入口と操作の突き合わせ（E1・E2）をしない。一覧を渡さずに呼んだ（標準入力が空の）ときも 0 行になるので、操作ごとの「入口が無い」を並べず、渡し方（`<一覧を出すコマンド> | harness lint entries` か `--from`）だけを伝える。
 
 ## 機能の仕様ではない入口（生存確認、静的なファイルや画面の配信）
 

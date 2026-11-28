@@ -17,10 +17,11 @@ hook の設定例（`.claude/settings.local.json`）、拒否ログ、hook を�
 | --- | --- | --- | --- |
 | 1 | `lint config --config <設定ファイル>`（設定の形。ルートで 1 回。unit の設定も lint config が読む） | lint 以上 | 収集 |
 | 2 | `lint spec --docs <docs>` | lint 以上 | 収集 |
-| 3 | `lint refs --root <root> --config <設定ファイル>`、続けて `lint entry`（テストの入口が、本番と同じ組み立てを呼んでいるか）。`commands.list_entries` がコマンドでない（未宣言・none）ときは、`lint entries` もここで実行する（none にできるかは、契約を読めば分かる） | lint 以上 | 収集 |
+| 3 | `lint refs --root <root> --config <設定ファイル>`、続けて `lint entry`（テストの入口が、本番と同じ組み立てを呼んでいるか）と `lint comments`（宣言した範囲のコードに、残してよいもの以外のコメントが無いか）。`commands.list_entries` がコマンドでない（未宣言・none）ときは、`lint entries` もここで実行する（none にできるかは、契約を読めば分かる） | lint 以上 | 収集 |
 | 4 | `commands.list_entries`（アプリの入口の一覧を出す。unit のディレクトリで実行し、標準出力だけを一時ファイルに書く） → `lint entries --from <一時ファイル>`（契約に無い入口と、入口の無い操作）。コマンドが失敗したら、失敗の名前は `list_entries` で、突き合わせは実行しない。`a | b` の形のコマンドは、シェルが対応していれば pipefail を付けて実行する（左側の失敗も失敗にする）。止められたときも一時ファイルを残さない。monorepo では unit の設定のコマンドを unit のディレクトリで実行する。続けて `run cases --root <root> --config <設定ファイル> --docs <docs>`。実行する実例があるのにアダプターが無い場合と skip した例は、run cases 自身が失敗にする | fast 以上 | 収集 |
 | 5 | `commands.typecheck` → `commands.lint` → `commands.test` → `lint coverage`（`test` が書いた実行の記録を読む。`test` が通ったときだけ） → `commands.extra` の各コマンド（書いた順） | fast 以上 | 最初の失敗で停止 |
 | 6 | `commands.system`（シナリオテスト全件。ブラウザ / シミュレーター / 実機） | full | 5 が通ったときだけ実行 |
+| 7 | 設定の `rules` の反例。反例を決まった場所に一時的に置いて `check` のコマンドをもう一度実行し、落とすことを確かめる（`../lint-config/README.md` の「反例」。ADR-0083） | `check` のコマンドと同じ | `check` のコマンドが通ったときだけ実行。置いた反例は消す |
 
 `--level` で、どこまで実行するかを選ぶ（既定は `full`）。
 
@@ -33,6 +34,7 @@ hook の設定例（`.claude/settings.local.json`）、拒否ログ、hook を�
 - level で実行しなかった検査は、`[verify] skip: …（--level lint では実行しない）` と表示する。黙って省かない。
 - level が `full` でないときは、通過しても「すべて通過」とは出さず、`[verify] 完了の判定ではない（level lint。テストもシナリオテストも実行していない）: 実行した N 検査はすべて通過（…）` と出す（Stop フックでは「終端ゲート通過（完了の判定ではない（level …）。…）」）。終了コードは 0 のまま。
 - 全失敗を一度に報告するため、1〜4 は（level が実行するものを）全部実行する。型検査を通らないコードのテストはノイズなので、5 は最初の失敗で止める。
+- 読むだけの同梱の検査（lint config・lint spec・lint refs・lint entry・lint comments と、一覧を渡さない lint entries）は、同時に動かす（`--jobs`。既定は CPU の数）。monorepo では、unit をまたいで同時に動く。結果は呼んだ順に並べるので、表示・失敗の一覧・終了コードは、1 つずつ実行したとき（`--jobs 1`）と同じになる。利用プロジェクトのコマンドと、その結果を読む検査（`commands.list_entries` → lint entries、run cases、`commands.typecheck` 以降、`rules` の反例）は、それまでに始めた検査が全部終わってから、1 つずつ実行する（ADR-0085）。同時に動かすと 1 つあたりの時間は延びるので、`--timeout` を極端に短くしているなら `--jobs` を下げる。
 - `--timeout` を超えた検査は `timeout:<検査>` という失敗になる。超えたコマンドは、シェルの子として動くテストランナーごと（プロセスグループごと）止める。`--timeout 0` は制限なし。
 - `commands.extra` の形が誤っているときは、extra から先（`system` も）を実行しない。
 - 設定（`harness.config.json`）が無ければ失敗（紐づきの検査は省略できない。ADR-0056）。JSON として読めなければ `config` の失敗。
@@ -62,7 +64,7 @@ hook の設定例（`.claude/settings.local.json`）、拒否ログ、hook を�
 ## 1 回の実行（CI・手元）
 
 ```bash
-node .harness/bin/harness.mjs verify [--level lint|fast|full] [--unit <名前>]... [--root <プロジェクトのルート>] [--timeout 300] [--tail 15] [--verbose]
+node .harness/bin/harness.mjs verify [--level lint|fast|full] [--unit <名前>]... [--root <プロジェクトのルート>] [--timeout 300] [--jobs <数>] [--tail 15] [--verbose]
 ```
 
 Stop フックと同じ検査を、標準入力もラウンドの記録も使わずに 1 回実行する。状態もログも残さない。終了コードは、すべて通過で 0、失敗があれば 1、使い方の誤りで 2。
@@ -80,7 +82,7 @@ CI では、再利用ワークフロー `.github/workflows/verify.yml` が `harn
 
 - **変更なし**: `git rev-parse HEAD` + `git status --porcelain` + `git diff HEAD` に、未追跡ファイル
   （`git ls-files -o --exclude-standard`）の中身、`harness.config.json`（unit のものも。ignore されていても）、
-  検査の並びが実行するコマンドのファイル（lint config・lint spec・lint refs・lint entry・lint entries・lint coverage・run cases）と共有の処理（`tools/_shared/*.mjs`）、
+  検査の並びが実行するコマンドのファイル（lint config・lint spec・lint refs・lint entry・lint comments・lint entries・lint coverage・run cases）と共有の処理（`tools/_shared/*.mjs`）、
   `--level` と `--unit` の指定を加えたハッシュを取る
   （自身の状態ディレクトリは除外）。最終成功時の記録と同じなら `[verify] 変更なし（最終合格 <ts>）` と
   表示して再実行せず終了を許可する。`--force` はこれを無効化する。
@@ -119,6 +121,7 @@ CI では、再利用ワークフロー `.github/workflows/verify.yml` が `harn
 | `--config <path>` | trace 設定（既定: プロジェクト直下の `harness.config.json`） |
 | `--log <path>` | 拒否ログ（既定 `.harness-gate/log.jsonl`）。同じディレクトリに `state.json` を保持 |
 | `--max-rounds <n>` | 人間へ解除するまでのセッションごとの連続阻止回数（既定 `2`） |
+| `--jobs <数>` | 読むだけの同梱の検査を同時に動かす数（既定は CPU の数。`1` で 1 つずつ実行する。結果は変わらない） |
 | `--timeout <sec>` | ステップごとのタイムアウト（既定 `300`）。設定の hook 自身の `timeout` は予想合計より大きくする |
 | `--tail <n>` | モデルへ返す各失敗ステップの出力行数（既定 `15`） |
 | `--force` | 最終成功時からツリーが未変更でも再実行 |

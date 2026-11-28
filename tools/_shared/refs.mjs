@@ -15,7 +15,9 @@
 //  検査の番号の表と義務表は tools/lint-refs/README.md が正本。
 
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { builtinModules } from "node:module";
+import { importsOf, isJsFile } from "./js-imports.mjs";
 import { parseFrontmatter } from "./frontmatter.mjs";
 import { inScope, isGlob } from "./glob.mjs";
 import { isMap, parseStrictYaml } from "./strict-yaml.mjs";
@@ -49,7 +51,17 @@ export const configError = (msg) => {
 
 //  ---- ファイル入出力 -----------------------------------------------------------
 
-export const read = (p) => readFileSync(p, "utf8");
+//  1 回の実行の中で同じファイルを読み直さない（lint refs が始めに有効にする。書き込むコマンド next-id は使わない）
+let readCache = null;
+export const useReadCache = () => {
+	readCache = new Map();
+};
+export const read = (p) => {
+	if (!readCache) return readFileSync(p, "utf8");
+	let t = readCache.get(p);
+	if (t === undefined) readCache.set(p, (t = readFileSync(p, "utf8")));
+	return t;
+};
 
 //  frontmatter は tools/_shared/frontmatter.mjs が唯一の読み方（lint spec / guard と同じ。曖昧な書き方は lint spec が違反にする）
 export const frontmatter = (path) => parseFrontmatter(read(path)).data;
@@ -67,21 +79,33 @@ export function listFiles(dir, pred) {
 //  exts が null なら拡張子で絞らない。node_modules と .git の中は見ない（ドットで始まるディレクトリは見る。
 //  隠した置き場の単位が走査から漏れて紐づき無しのまま通らないように）。壊れたシンボリックリンクと、
 //  ディレクトリを指すシンボリックリンク（循環しうる）は辿らない
-export function walk(dir, exts, top = true) {
-	const out = [];
+export function walk(dir, exts) {
 	let st;
 	try {
-		st = top ? statSync(dir) : lstatSync(dir);
-		if (st.isSymbolicLink()) st = statSync(dir);
-		if (!top && st.isDirectory() && lstatSync(dir).isSymbolicLink()) return out;
+		st = statSync(dir);
 	} catch {
-		return out;
+		return [];
 	}
-	if (!st.isDirectory()) return !exts || exts.some((e) => dir.endsWith(e)) ? [dir] : [];
-	for (const d of readdirSync(dir)) {
-		if (d === "node_modules" || d === ".git") continue;
-		out.push(...walk(join(dir, d), exts, false));
-	}
+	const take = (p) => !exts || exts.some((e) => p.endsWith(e));
+	if (!st.isDirectory()) return take(dir) ? [dir] : [];
+	const out = [];
+	const rec = (d) => {
+		for (const e of readdirSync(d, { withFileTypes: true })) {
+			if (e.name === "node_modules" || e.name === ".git") continue;
+			const p = join(d, e.name);
+			if (e.isDirectory()) rec(p);
+			else if (e.isSymbolicLink()) {
+				let t;
+				try {
+					t = statSync(p);
+				} catch {
+					continue; //  壊れたリンク
+				}
+				if (!t.isDirectory() && take(p)) out.push(p);
+			} else if (take(p)) out.push(p);
+		}
+	};
+	rec(dir);
 	return out.sort();
 }
 
@@ -122,7 +146,13 @@ export function loadConfig(root, configPath) {
 }
 
 export const p = (cfg, keyPath) => join(cfg._root, lookup(cfg, keyPath));
-export const rel = (cfg, path) => relative(cfg._root, path).split("\\").join("/");
+//  path が root の下の正規化された絶対パスなら、relative と同じ結果を文字列の切り出しで作る（それ以外は relative に任せる）
+export const rel = (cfg, path) => {
+	const root = cfg._root;
+	if (sep === "/" && root.length > 1 && !root.endsWith("/") && path.length > root.length + 1 && path.startsWith(root) && path[root.length] === "/" && !/(^|\/)\.\.?(\/|$)|\/\/|\/$/.test(path.slice(root.length + 1)))
+		return path.slice(root.length + 1);
+	return relative(root, path).split("\\").join("/");
+};
 
 //  紐づきの検査に要る宣言（ADR-0056）。省略は設定エラーで、対象が無いなら { "none": "<理由>" } と宣言する。
 //  省略と不在を区別するのは、契約の auth: none / operations: {} と同じ（黙って検査を省かない）
@@ -254,9 +284,22 @@ export function checkDeclarations(cfg) {
 	//  layering は紐づきではないので省略できるが、書くなら型を揃える（文字列を配列として回すと黙って通る）
 	if (cfg.layering !== undefined) {
 		const lay = cfg.layering;
-		if (!isMap(lay) || !kindOk.path(lay.root) || !isMap(lay.forbidden) || !Object.values(lay.forbidden).every(kindOk.paths) || !kindOk.paths(lay.import_patterns))
-			errors.push("layering は { root: 文字列, forbidden: { 層: [層, …] }, import_patterns: [正規表現, …] } にする");
-		else if (lay.layer_pattern !== undefined && !kindOk.path(lay.layer_pattern)) errors.push("layering.layer_pattern は文字列にする");
+		const exts = isMap(declared(cfg.source)) && kindOk.paths(cfg.source.extensions) ? cfg.source.extensions : null;
+		const known = ["_comment", "root", "layer_pattern", "forbidden", "aliases", "import_patterns"];
+		if (!isMap(lay) || !kindOk.path(lay.root) || !isMap(lay.forbidden) || !Object.values(lay.forbidden).every(kindOk.paths))
+			errors.push("layering は { root: 文字列, forbidden: { 層: [層, …] } } にする（JS / TS の別名は aliases、JS / TS でない言語の import の書き方は import_patterns）");
+		else {
+			for (const k of Object.keys(lay)) if (!known.includes(k)) errors.push(`layering に知らないキー「${k}」がある（${known.slice(1).join(" / ")} だけ）`);
+			if (lay.layer_pattern !== undefined && !kindOk.path(lay.layer_pattern)) errors.push("layering.layer_pattern は文字列にする");
+			if (lay.aliases !== undefined && (!isMap(lay.aliases) || !Object.entries(lay.aliases).every(([k, v]) => k.trim() !== "" && kindOk.path(v))))
+				errors.push('layering.aliases は { "<参照先の接頭辞>": "<プロジェクトのルートからのディレクトリ>" } にする（例: { "@/": "src/" }）');
+			//  JS / TS は字句で読む（ADR-0082）。import_patterns を読むのは、それ以外の言語のファイルだけ
+			if (lay.import_patterns !== undefined && !kindOk.paths(lay.import_patterns)) errors.push("layering.import_patterns は正規表現の文字列の配列にする");
+			else if (exts && exts.every(isJsFile) && lay.import_patterns !== undefined)
+				errors.push("layering.import_patterns は、JS / TS のファイルには使わない（import は字句で読む。ADR-0082）。source.extensions が JS / TS だけなので、キーを削除する。@/ のような別名は layering.aliases に書く");
+			else if (exts && !exts.every(isJsFile) && lay.import_patterns === undefined)
+				errors.push(`layering.import_patterns が無い（source.extensions に JS / TS でない拡張子 ${exts.filter((e) => !isJsFile(e)).join("、")} がある。その言語の import の書き方を、{layer} を含む正規表現で書く）`);
+		}
 	}
 	//  廃止した例外の経路（ADR-0055 / ADR-0056）。残っていれば移行を促して止める
 	for (const [keyPath, hint] of [
@@ -655,22 +698,97 @@ export function layerOf(parts, pattern) {
 	return layer;
 }
 
+//  参照先（解決したパス）が属する層。層のディレクトリそのもの（index を指す import）も、その層に数える
+function layerOfTarget(root, abs, pattern) {
+	const r = relative(root, abs);
+	if (r === "" || r.startsWith("..") || isAbsolute(r)) return null;
+	const parts = r.split(/[\\/]/);
+	const segs = pattern.split("/").filter(Boolean);
+	if (parts.length < segs.length) return null;
+	let layer = null;
+	for (let i = 0; i < segs.length; i++) {
+		if (segs[i] === "{layer}") layer = parts[i];
+		else if (segs[i] !== "*" && segs[i] !== parts[i]) return null;
+	}
+	return layer;
+}
+
+//  そのディレクトリから上の package.json が依存に挙げるパッケージの名前（monorepo のルートに寄せた依存も含める）
+const DEP_KEYS = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
+function packagesFrom(dir, cache) {
+	if (cache.has(dir)) return cache.get(dir);
+	const parent = dirname(dir);
+	const names = new Set(parent === dir ? [] : packagesFrom(parent, cache));
+	const file = join(dir, "package.json");
+	if (existsSync(file)) {
+		try {
+			const pkg = JSON.parse(read(file));
+			for (const k of DEP_KEYS) if (isMap(pkg[k])) for (const name of Object.keys(pkg[k])) names.add(name);
+		} catch {
+			//  読めない package.json は、依存を 1 つも挙げていないものとして扱う（参照先は「分からない」になり、違反として見える）
+		}
+	}
+	cache.set(dir, names);
+	return names;
+}
+
+const BUILTINS = new Set(builtinModules);
+//  JS / TS の参照先を解決する。戻り: { abs }（プロジェクトの中のパス） / { external: true } / { unknown: true }
+function resolveSpecifier(cfg, lay, file, spec, cache) {
+	if (spec === "." || spec === ".." || spec.startsWith("./") || spec.startsWith("../")) return { abs: resolve(dirname(file), spec) };
+	if (spec.startsWith("/")) return { abs: spec };
+	const aliases = (cache.aliases ??= Object.entries(lay.aliases || {}).sort((a, b) => b[0].length - a[0].length));
+	for (const [prefix, dir] of aliases) {
+		if (spec === prefix.replace(/\/$/, "")) return { abs: join(cfg._root, dir) };
+		if (spec.startsWith(prefix)) return { abs: join(cfg._root, dir, spec.slice(prefix.length)) };
+	}
+	if (/^[a-z][a-z0-9+.-]*:/i.test(spec)) return { external: true }; //  node:fs、cloudflare:workers、virtual:… など
+	const segs = spec.split("/");
+	const name = spec.startsWith("@") ? segs.slice(0, 2).join("/") : segs[0];
+	if (BUILTINS.has(spec) || BUILTINS.has(name)) return { external: true };
+	const deps = packagesFrom(dirname(file), cache);
+	if (deps.has(name) || deps.has(`@types/${name.replace(/^@/, "").replace("/", "__")}`)) return { external: true };
+	return { unknown: true };
+}
+
+//  層の向き（C6）。JS / TS のファイルは、import の参照先を字句で集め（tools/_shared/js-imports.mjs）、参照先のパスが属する層で判定する。
+//  それ以外の言語のファイルは、layering.import_patterns の正規表現をファイルの文字に当てる（ADR-0082）。
+//  見るのは source の範囲のファイルだけ（テストを source.dirs から外していれば、テストの import は見ない）
 export function checkLayering(cfg) {
 	const lay = cfg.layering;
 	if (!lay || !declared(cfg.source)) return [];
 	const root = join(cfg._root, lay.root);
-	const violations = [];
+	const pattern = lay.layer_pattern || "{layer}";
+	const violations = new Set();
+	const cache = new Map();
 	for (const path of walk(root, cfg.source.extensions)) {
+		if (Array.isArray(cfg.source.dirs) && !inScope(rel(cfg, path), cfg.source.dirs)) continue;
 		const parts = relative(root, path).split(/[\\/]/);
-		const layer = layerOf(parts, lay.layer_pattern || "{layer}");
+		const layer = layerOf(parts, pattern);
 		if (!layer || !(layer in lay.forbidden)) continue;
 		const text = read(path);
-		for (const forbidden of lay.forbidden[layer]) {
-			const pats = lay.import_patterns.map((t) => compile("layering.import_patterns", t.split("{layer}").join(forbidden), "m"));
-			if (pats.some((re) => re.test(text))) violations.push(`${rel(cfg, path)}: ${layer} 層が ${forbidden} 層へ依存`);
+		if (!isJsFile(path)) {
+			for (const forbidden of lay.forbidden[layer]) {
+				const pats = (lay.import_patterns || []).map((t) => compile("layering.import_patterns", t.split("{layer}").join(forbidden), "m"));
+				if (pats.some((re) => re.test(text))) violations.add(`${rel(cfg, path)}: ${layer} 層が ${forbidden} 層へ依存`);
+			}
+			continue;
+		}
+		for (const imp of importsOf(text)) {
+			const at = `${rel(cfg, path)}:${imp.line}`;
+			if (imp.spec === null) {
+				violations.add(`${at}: ${layer} 層の ${imp.how} の参照先が文字列 1 つでないので、どの層を指すか判定できない（参照先を文字列で書く）`);
+				continue;
+			}
+			const to = resolveSpecifier(cfg, lay, path, imp.spec, cache);
+			if (to.unknown)
+				violations.add(`${at}: ${layer} 層の参照先 "${imp.spec}" がどこを指すか分からない（package.json の依存にも layering.aliases にも無い。プロジェクトの中を指す別名なら、layering.aliases に { "<接頭辞>": "<ディレクトリ>" } を書く）`);
+			if (!to.abs) continue;
+			const target = layerOfTarget(root, to.abs, pattern);
+			if (target && target !== layer && lay.forbidden[layer].includes(target)) violations.add(`${at}: ${layer} 層が ${target} 層へ依存（${imp.spec}）`);
 		}
 	}
-	return violations;
+	return [...violations];
 }
 
 //  契約語彙（docs.shared の errorCodes のキー）。読み方は tools/_shared/strict-yaml.mjs（lint spec / run cases と同じ）。

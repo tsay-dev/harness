@@ -162,3 +162,12 @@ test("entries: 一覧を標準入力のパイプで受け、書き手が遅れ�
 	assert.equal(code, 0, out + err);
 	assert.match(out, /OK: 入口 5 件/);
 });
+
+test("entries E4: 一覧を渡さずに呼んだとき（標準入力が空）は、渡し方を伝え、操作ごとの E2 を並べない", () => {
+	const d = project({ cfg: entriesCfg(), files: DOCS, lcov: null });
+	const r = spawnSync(process.execPath, [toolOf("entries"), "--root", d], { input: "", encoding: "utf8" });
+	assert.equal(r.status, 1, r.stdout + r.stderr);
+	assert.match(r.stdout, /E4  入口の一覧が 0 行[^]*標準入力から何も届いていない[^]*node scripts\/list-entries\.mjs \| harness lint entries[^]*突き合わせ（E1・E2）はしていない/);
+	assert.doesNotMatch(r.stdout, /err  E[12]  /);
+	assert.match(r.stdout, /違反 1 件/);
+});
