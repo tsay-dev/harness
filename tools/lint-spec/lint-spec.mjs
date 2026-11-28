@@ -525,6 +525,11 @@ function validateContract(file, text, dirId, xKeys, shared, entryScope = true) {
 	const at = (line) => (line ? `${file}:${line}` : file);
 	const { root, problems } = parseStrictYaml(text);
 	for (const p of problems) err(at(p.line), p.msg);
+	//  最上位がキーと値の並びでない契約（中身が 1 語だけ、配列など）は、ここで止める（先を読むと例外で落ち、ほかの文書の違反が出なくなる）
+	if (!isMap(root)) {
+		err(file, `契約の最上位が、キーと値の並びでない（実際: ${JSON.stringify(root).slice(0, 60)}）。x-uc / x-status / operations などのキーを書く（テンプレート templates/develop/contract.yaml 参照）`);
+		return { id: dirId, status: null, errorCount: 0, legacy: true, text };
+	}
 
 	//  旧 OpenAPI 契約の検出（ハードカット。docs/adr/0001）
 	if ("openapi" in root || "paths" in root) {
@@ -883,6 +888,10 @@ function loadShared(docsDir) {
 	const text = readFileSync(file, "utf8");
 	const { root, problems } = parseStrictYaml(text);
 	for (const p of problems) err(`${file}:${p.line}`, p.msg);
+	if (!isMap(root)) {
+		err(file, `共有語彙の最上位が、キーと値の並びでない（実際: ${JSON.stringify(root).slice(0, 60)}）。authSchemes / errorCodes / schemas のキーを書く（テンプレート templates/develop/components.yaml 参照）`);
+		return { file, authSchemes: {}, errorCodes: {} };
+	}
 	if ("components" in root && !("errorCodes" in root))
 		err(file, `旧フォーマット（OpenAPI components）の共有語彙を検出。/docs-migrate で authSchemes / errorCodes へ移行する`);
 	const authSchemes = isMap(root["authSchemes"]) ? root["authSchemes"] : root["authSchemes"] === null ? {} : null;
