@@ -17,7 +17,7 @@ hook の設定例（`.claude/settings.local.json`）、拒否ログ、hook を�
 | --- | --- | --- | --- |
 | 1 | `lint config --config <設定ファイル>`（設定の形。ルートで 1 回。unit の設定も lint config が読む） | lint 以上 | 収集 |
 | 2 | `lint spec --docs <docs>` | lint 以上 | 収集 |
-| 3 | `lint refs --root <root> --config <設定ファイル>`、続けて `lint entry`（テストの入口が、本番と同じ組み立てを呼んでいるか）。`commands.list_entries` がコマンドでない（未宣言・none）ときは、`lint entries` もここで実行する（none にできるかは、契約を読めば分かる） | lint 以上 | 収集 |
+| 3 | `lint refs --root <root> --config <設定ファイル>`、続けて `lint entry`（テストの入口が、本番と同じ組み立てを呼んでいるか）と `lint comments`（宣言した範囲のコードに、残してよいもの以外のコメントが無いか）。`commands.list_entries` がコマンドでない（未宣言・none）ときは、`lint entries` もここで実行する（none にできるかは、契約を読めば分かる） | lint 以上 | 収集 |
 | 4 | `commands.list_entries`（アプリの入口の一覧を出す。unit のディレクトリで実行し、標準出力だけを一時ファイルに書く） → `lint entries --from <一時ファイル>`（契約に無い入口と、入口の無い操作）。コマンドが失敗したら、失敗の名前は `list_entries` で、突き合わせは実行しない。`a | b` の形のコマンドは、シェルが対応していれば pipefail を付けて実行する（左側の失敗も失敗にする）。止められたときも一時ファイルを残さない。monorepo では unit の設定のコマンドを unit のディレクトリで実行する。続けて `run cases --root <root> --config <設定ファイル> --docs <docs>`。実行する実例があるのにアダプターが無い場合と skip した例は、run cases 自身が失敗にする | fast 以上 | 収集 |
 | 5 | `commands.typecheck` → `commands.lint` → `commands.test` → `lint coverage`（`test` が書いた実行の記録を読む。`test` が通ったときだけ） → `commands.extra` の各コマンド（書いた順） | fast 以上 | 最初の失敗で停止 |
 | 6 | `commands.system`（シナリオテスト全件。ブラウザ / シミュレーター / 実機） | full | 5 が通ったときだけ実行 |
@@ -81,7 +81,7 @@ CI では、再利用ワークフロー `.github/workflows/verify.yml` が `harn
 
 - **変更なし**: `git rev-parse HEAD` + `git status --porcelain` + `git diff HEAD` に、未追跡ファイル
   （`git ls-files -o --exclude-standard`）の中身、`harness.config.json`（unit のものも。ignore されていても）、
-  検査の並びが実行するコマンドのファイル（lint config・lint spec・lint refs・lint entry・lint entries・lint coverage・run cases）と共有の処理（`tools/_shared/*.mjs`）、
+  検査の並びが実行するコマンドのファイル（lint config・lint spec・lint refs・lint entry・lint comments・lint entries・lint coverage・run cases）と共有の処理（`tools/_shared/*.mjs`）、
   `--level` と `--unit` の指定を加えたハッシュを取る
   （自身の状態ディレクトリは除外）。最終成功時の記録と同じなら `[verify] 変更なし（最終合格 <ts>）` と
   表示して再実行せず終了を許可する。`--force` はこれを無効化する。

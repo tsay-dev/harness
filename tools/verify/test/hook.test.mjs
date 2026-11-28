@@ -14,7 +14,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const GATE = join(HERE, "..", "verify.mjs");
 const GATE_LOG = join(HERE, "..", "..", "_shared", "gate-log.mjs");
 //  検査の並びが実行するコマンド（置き場とファイルの名前）
-const SUITE = ["lint-config", "lint-spec", "lint-refs", "lint-entry", "lint-entries", "run-cases", "lint-coverage"];
+const SUITE = ["lint-config", "lint-spec", "lint-refs", "lint-entry", "lint-comments", "lint-entries", "run-cases", "lint-coverage"];
 const TEMPLATE = join(HERE, "..", "..", "..", "templates", "develop", "harness.config.json");
 
 const NONE = { none: "テストでは使わない" };
@@ -107,7 +107,7 @@ test("verify --hook: 合格 → 変更なし skip → 不通過ブロック → 
 	//  (a) 全部通過。none は理由を表示して skip
 	const a = runGate(root, stop(root), opt);
 	assert.equal(a.status, 0, a.stderr + a.stdout);
-	assert.match(a.stdout, /\[verify\] 終端ゲート通過（8 検査、skip: typecheck, lint, system）/);
+	assert.match(a.stdout, /\[verify\] 終端ゲート通過（9 検査、skip: typecheck, lint, system）/);
 	assert.match(a.stdout, /skip: commands\.typecheck = none（テストでは使わない）/);
 	assert.equal(last(root).decision, "pass");
 	assert.equal(last(root).session, "s1");
@@ -121,13 +121,13 @@ test("verify --hook: 合格 → 変更なし skip → 不通過ブロック → 
 	assert.deepEqual(c1.map((c) => c.name), SUITE);
 	assert.deepEqual(c1[3].args, ["--root", root, "--config", join(root, "harness.config.json")]);
 	//  commands.list_entries がコマンドでない（ここでは未宣言）ときは、一覧を渡さずに呼ぶ（宣言の判定は lint entries がする）
-	assert.deepEqual(c1[4].args, ["--root", root, "--config", join(root, "harness.config.json")]);
-	assert.deepEqual(c1[6].args.slice(0, 5), ["--root", root, "--config", join(root, "harness.config.json"), "--since"]);
-	assert.ok(Math.abs(Number(c1[6].args[5]) - Date.now()) < 60_000, "--since が test を始めた時刻になっていない");
+	assert.deepEqual(c1[5].args, ["--root", root, "--config", join(root, "harness.config.json")]);
+	assert.deepEqual(c1[7].args.slice(0, 5), ["--root", root, "--config", join(root, "harness.config.json"), "--since"]);
+	assert.ok(Math.abs(Number(c1[7].args[5]) - Date.now()) < 60_000, "--since が test を始めた時刻になっていない");
 	assert.deepEqual(c1[0].args, ["--config", join(root, "harness.config.json")]);
 	assert.deepEqual(c1[1].args, ["--docs", join(root, "docs")]);
 	assert.deepEqual(c1[2].args, ["--root", root, "--config", join(root, "harness.config.json")]);
-	assert.deepEqual(c1[5].args, ["--root", root, "--config", join(root, "harness.config.json"), "--docs", join(root, "docs")]);
+	assert.deepEqual(c1[6].args, ["--root", root, "--config", join(root, "harness.config.json"), "--docs", join(root, "docs")]);
 
 	//  (b) 同じ木で再度 Stop → 再検査しない（.harness-gate/ が増えても指紋は変わらない）
 	const b = runGate(root, stop(root), opt);
@@ -276,7 +276,7 @@ test("verify --hook: commands の typecheck / lint / test / system は宣言か 
 	writeConfig(root, { tests: { none: "テストを持たない" }, commands: cmds({ test: NONE }) });
 	const e = runGate(root, stop(root), opt);
 	assert.equal(e.status, 0, e.stderr);
-	assert.match(e.stdout, /終端ゲート通過（6 検査、skip: typecheck, lint, test, system）/);
+	assert.match(e.stdout, /終端ゲート通過（7 検査、skip: typecheck, lint, test, system）/);
 
 	//  (f) harness.config.json の JSON 構文の誤りは例外でなく失敗の 1 項目
 	writeConfig(root, "{ not json");
@@ -310,7 +310,7 @@ test("verify --hook: commands.system は test の後に 1 回走り、test が�
 	writeConfig(root, { commands: cmds({ test: "exit 0", system: "exit 0" }) });
 	const c = runGate(root, stop(root, { session_id: "s3" }), opt);
 	assert.equal(c.status, 0, c.stderr);
-	assert.match(c.stdout, /終端ゲート通過（9 検査、skip: typecheck, lint）/);
+	assert.match(c.stdout, /終端ゲート通過（10 検査、skip: typecheck, lint）/);
 
 	//  (d) 検査器の失敗は全部集める（lint spec と run cases の両方）
 	const d = runGate(root, stop(root, { session_id: "s4" }), { ...opt, args: ["--force"], fail: "lint-spec,run-cases" });
@@ -397,14 +397,15 @@ test("verify --hook: monorepo（git.units）は unit ごとに、検査と unit 
 	assert.deepEqual(c.map((x) => x.name), SUITE);
 	assert.deepEqual(c[3].args, ["--root", web, "--config", join(web, "harness.config.json")]);
 	//  入口の一覧のコマンドも、unit のディレクトリで実行し、unit の設定と一緒に渡す
-	assert.deepEqual(c[4].args.slice(0, 5), ["--root", web, "--config", join(web, "harness.config.json"), "--from"]);
+	assert.deepEqual(c[4].args, ["--root", web, "--config", join(web, "harness.config.json")]);
+	assert.deepEqual(c[5].args.slice(0, 5), ["--root", web, "--config", join(web, "harness.config.json"), "--from"]);
 	assert.equal(realpathSync(readFileSync(join(web, "listed-in.txt"), "utf8").trim()), realpathSync(web));
 	assert.ok(!existsSync(join(root, "listed-in.txt")));
-	assert.deepEqual(c[6].args.slice(0, 4), ["--root", web, "--config", join(web, "harness.config.json")]);
+	assert.deepEqual(c[7].args.slice(0, 4), ["--root", web, "--config", join(web, "harness.config.json")]);
 	assert.deepEqual(c[0].args, ["--config", join(root, "harness.config.json")]);
 	assert.deepEqual(c[1].args, ["--docs", join(web, "docs")]);
 	assert.deepEqual(c[2].args, ["--root", web, "--config", join(web, "harness.config.json")]);
-	assert.deepEqual(c[5].args, ["--root", web, "--config", join(web, "harness.config.json"), "--docs", join(web, "docs")]);
+	assert.deepEqual(c[6].args, ["--root", web, "--config", join(web, "harness.config.json"), "--docs", join(web, "docs")]);
 	//  unit の commands は unit のディレクトリで実行する
 	assert.equal(realpathSync(readFileSync(join(web, "ran-test.txt"), "utf8").trim()), realpathSync(web));
 
@@ -463,16 +464,16 @@ test("verify --hook: --level で、どこまで実行するかを選ぶ。実行
 	const a = runGate(root, stop(root), { tools, args: ["--level", "lint"] });
 	assert.equal(a.status, 0, a.stderr);
 	assert.equal(ran(), "");
-	assert.deepEqual(calls(tools).map((c) => c.name), ["lint-config", "lint-spec", "lint-refs", "lint-entry", "lint-entries"]);
+	assert.deepEqual(calls(tools).map((c) => c.name), ["lint-config", "lint-spec", "lint-refs", "lint-entry", "lint-comments", "lint-entries"]);
 	assert.match(a.stdout, /skip: run cases（--level lint では実行しない）/);
 	assert.match(a.stdout, /skip: commands\.test（--level lint では実行しない）/);
-	assert.match(a.stdout, /\[verify\] 終端ゲート通過（完了の判定ではない（level lint。テストもシナリオテストも実行していない）。5 検査、/);
+	assert.match(a.stdout, /\[verify\] 終端ゲート通過（完了の判定ではない（level lint。テストもシナリオテストも実行していない）。6 検査、/);
 
 	//  fast: typecheck → lint → test → extra。system は実行しない
 	const b = runGate(root, stop(root), { tools, args: ["--level", "fast"] });
 	assert.equal(b.status, 0, b.stderr);
 	assert.equal(ran(), "tux");
-	assert.equal(calls(tools).length, 7);
+	assert.equal(calls(tools).length, 8);
 	assert.match(b.stdout, /skip: commands\.system（--level fast では実行しない）/);
 	reset();
 
@@ -524,14 +525,14 @@ test("verify --hook: 入口の一覧は commands.list_entries に出させ、標
 	assert.equal(readFileSync(listPath, "utf8"), `${list}\n`, "標準出力だけを渡す（標準エラーを混ぜない）");
 	assert.equal(realpathSync(readFileSync(join(root, "listed-in.txt"), "utf8").trim()), realpathSync(root));
 	assert.deepEqual(names(), SUITE);
-	assert.match(a.stdout, /終端ゲート通過（9 検査、/);
+	assert.match(a.stdout, /終端ゲート通過（10 検査、/);
 
 	//  level lint では、利用プロジェクトのコマンドを実行しないので、突き合わせも実行せず、skip として表示する
 	rmSync(join(root, "listed-in.txt"));
 	const l = runGate(root, stop(root), { tools, args: ["--level", "lint", "--force"] });
 	assert.equal(l.status, 0, l.stderr);
 	assert.ok(!existsSync(join(root, "listed-in.txt")));
-	assert.deepEqual(names(), ["lint-config", "lint-spec", "lint-refs", "lint-entry"]);
+	assert.deepEqual(names(), ["lint-config", "lint-spec", "lint-refs", "lint-entry", "lint-comments"]);
 	assert.match(l.stdout, /skip: entries（--level lint では、入口の一覧を出すコマンド commands\.list_entries を実行しない）/);
 
 	//  一覧を出すコマンドが失敗したら、失敗の名前は list_entries。読めない一覧で突き合わせをしない（ほかの検査は続ける）
@@ -540,7 +541,7 @@ test("verify --hook: 入口の一覧は commands.list_entries に出させ、標
 	assert.equal(f.status, 2, f.stdout);
 	assert.deepEqual(last(root).failures, ["list_entries"]);
 	assert.match(f.stderr, /起動できない/);
-	assert.deepEqual(names(), ["lint-config", "lint-spec", "lint-refs", "lint-entry", "run-cases", "lint-coverage"]);
+	assert.deepEqual(names(), ["lint-config", "lint-spec", "lint-refs", "lint-entry", "lint-comments", "run-cases", "lint-coverage"]);
 
 	//  コマンドの末尾が「# コメント」でも、出力の受け取りがコメントに飲まれない（構文エラーにならず、一覧が渡る）
 	rmSync(listPath, { force: true });
@@ -562,7 +563,7 @@ test("verify --hook: 入口の一覧は commands.list_entries に出させ、標
 	//  none の宣言は、level lint でも lint entries に判定させる（none にできるかは契約を読めば分かる）
 	writeConfig(root, { commands: cmds({ list_entries: { none: "外から呼ばれる入口が無い" } }) });
 	assert.equal(runGate(root, stop(root), { tools, args: ["--level", "lint", "--force"] }).status, 0);
-	assert.deepEqual(names(), ["lint-config", "lint-spec", "lint-refs", "lint-entry", "lint-entries"]);
+	assert.deepEqual(names(), ["lint-config", "lint-spec", "lint-refs", "lint-entry", "lint-comments", "lint-entries"]);
 });
 
 test("verify --hook: 実行の記録の検査は test が通った直後にだけ実行し、落ちたら extra と system を実行しない", (t) => {
@@ -763,7 +764,7 @@ test("verify --hook: 実際の lint spec / lint refs / run cases とテンプレ
 	const root = makeRoot(t, cfg);
 	const r = runGate(root, stop(root));
 	assert.equal(r.status, 0, r.stderr + r.stdout);
-	assert.match(r.stdout, /終端ゲート通過（8 検査、skip: typecheck, lint, system）/);
+	assert.match(r.stdout, /終端ゲート通過（9 検査、skip: typecheck, lint, system）/);
 });
 
 //  ---- rules の反例（ADR-0083） -------------------------------------------------

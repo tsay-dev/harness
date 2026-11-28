@@ -28,7 +28,7 @@ const cmds = (over = {}) => ({ typecheck: NONE, lint: NONE, test: "exit 0", syst
 //  呼ばれたら名前を記録して終わるだけの偽の検査（STUB_FAIL に名前があれば失敗）
 function makeTools() {
 	const dir = temp("harness verify tools ");
-	for (const n of ["lint-config", "lint-spec", "lint-refs", "lint-entry", "lint-entries", "run-cases", "lint-coverage"]) {
+	for (const n of ["lint-config", "lint-spec", "lint-refs", "lint-entry", "lint-comments", "lint-entries", "run-cases", "lint-coverage"]) {
 		mkdirSync(join(dir, n), { recursive: true });
 		writeFileSync(
 			join(dir, n, `${n}.mjs`),
@@ -58,8 +58,8 @@ test("verify: すべて通れば 0。標準入力を読まず、状態もログ�
 	const root = makeRoot({ commands: cmds({ test: "pwd > ran.txt" }) });
 	const r = run(root, [], { tools });
 	assert.equal(r.status, 0, r.stdout + r.stderr);
-	assert.match(r.stdout, /\[verify\] すべて通過（level full。8 検査、skip: typecheck, lint, system）/);
-	assert.deepEqual(calls(tools), ["lint-config", "lint-spec", "lint-refs", "lint-entry", "lint-entries", "run-cases", "lint-coverage"]);
+	assert.match(r.stdout, /\[verify\] すべて通過（level full。9 検査、skip: typecheck, lint, system）/);
+	assert.deepEqual(calls(tools), ["lint-config", "lint-spec", "lint-refs", "lint-entry", "lint-comments", "lint-entries", "run-cases", "lint-coverage"]);
 	assert.ok(existsSync(join(root, "ran.txt")));
 	assert.ok(!existsSync(join(root, ".harness-gate")), "フックの状態を作っている");
 });
@@ -69,7 +69,7 @@ test("verify: 失敗があれば 1。失敗した検査の名前と出力の末�
 	const root = makeRoot({ commands: cmds({ test: "echo boom; exit 3" }) });
 	const r = run(root, [], { tools, fail: "lint-refs" });
 	assert.equal(r.status, 1, r.stdout);
-	assert.match(r.stderr, /\[verify\] 失敗 2 件（level full。7 検査）: lint refs, test/);
+	assert.match(r.stderr, /\[verify\] 失敗 2 件（level full。8 検査）: lint refs, test/);
 	assert.match(r.stderr, /  lint refs: exit 1\n    lint-refs red/);
 	assert.match(r.stderr, /  test: exit 3\n    boom/);
 });

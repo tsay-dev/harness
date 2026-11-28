@@ -22,6 +22,7 @@ const ROUTES = [
 	[["lint", "entry"], "lint-entry/lint-entry.mjs"],
 	[["lint", "coverage"], "lint-coverage/lint-coverage.mjs"],
 	[["lint", "entries"], "lint-entries/lint-entries.mjs"],
+	[["lint", "comments"], "lint-comments/lint-comments.mjs"],
 	[["lint", "git", "branch"], "lint-git-branch/lint-git-branch.mjs"],
 	[["lint", "git", "message"], "lint-git-message/lint-git-message.mjs"],
 	[["lint", "git", "uc"], "lint-git-uc/lint-git-uc.mjs"],

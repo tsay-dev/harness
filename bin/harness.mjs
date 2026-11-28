@@ -38,6 +38,7 @@ const COMMANDS = [
 	{ group: "読むだけ", words: ["lint", "entry"], desc: "テストの入口が、本番と同じ組み立てを呼んでいるかを検査する" },
 	{ group: "読むだけ", words: ["lint", "coverage"], desc: "テストの実行の記録を読み、どのテストからも実行されなかったソースと関数を洗い出す" },
 	{ group: "読むだけ", words: ["lint", "entries"], desc: "アプリの入口の一覧（--from か標準入力）を契約と突き合わせ、契約に無い入口と入口の無い操作を洗い出す" },
+	{ group: "読むだけ", words: ["lint", "comments"], desc: "宣言した範囲のコードに、残してよいもの以外のコメントが無いかを検査する" },
 	{ group: "読むだけ", words: ["lint", "git", "branch"], desc: "ブランチ名の書式を検査する" },
 	{ group: "読むだけ", words: ["lint", "git", "message"], desc: "コミットメッセージの書式を検査する" },
 	{ group: "読むだけ", words: ["lint", "git", "uc"], desc: "コミットが指す UC が実装に入れる状態かを検査する" },

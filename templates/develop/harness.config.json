@@ -102,6 +102,7 @@
   "rules": {},
   "conventions": [],
   "exceptions": [],
+  "comments": { "none": "まだ宣言していない。コードのコメントを禁止する範囲が決まったら { \"dirs\": [\"<パスか glob>\"], \"allow\": [] } に書き換える。範囲の中のコメントは、テストの注釈（@covers / @scenario）と、allow に { \"pattern\": \"<正規表現>\", \"reason\": \"<道具が読む理由>\" } で宣言したもの以外、すべて違反になる。範囲はフォルダ単位で広げていく（tools/lint-comments/README.md）" },
   "entry": { "none": "まだ宣言していない。本番の組み立てとテストの入口が決まったら { \"compose\": \"<ファイル>#<名前>\", \"test_entry\": \"<ファイル>#<名前>\" } に書き換える（tools/lint-entry/README.md）" },
   "coverage": { "none": "まだ宣言していない。none にできるのは、active な REQ が無い間だけ（最初の REQ を active にする前に宣言する。C26）。テストのコマンドが実行の記録（lcov。関数ごとの FN / FNDA を含む）を書き出すようにしたら { \"report\": \"<記録のファイル>\", \"not_run\": [] } に書き換える。not_run には、どのテストからも実行されないことを認めたファイル（\"<ファイル>\"）と関数（\"<ファイル>#<関数の名前>\"）を、理由と一緒に書く。関数ごとの情報を出せない道具（記録に FN / FNDA が 1 つも無い）のときだけ \"functions\": { \"none\": \"<理由>\" } を足せる（tools/lint-coverage/README.md）" }
 }

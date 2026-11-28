@@ -9,6 +9,7 @@
 //      2. lint spec                    仕様の文書の書式と状態の決まり
 //      3. lint refs                    仕様・コード・テストの ID の紐づき
 //         lint entry                   テストの入口が、本番と同じ組み立てを呼んでいるか
+//         lint comments                宣言した範囲のコードに、残してよいもの以外のコメントが無いか（ADR-0084）
 //         lint entries                 commands.list_entries がコマンドでないとき（未宣言・none・形の誤り）は、ここで読むだけの判定をする
 //                                      （none にできるのは、撤回されていない UC の fixed の契約に inbound の操作が無い間だけ）
 //      commands の宣言の検査（typecheck / lint / test / system は、コマンドか理由付きの none が必須）
@@ -49,7 +50,7 @@ export const LEVELS = ["lint", "fast", "full"];
 export const COMMAND_KEYS = ["typecheck", "lint", "test", "system"];
 //  検査の並びが実行するコマンド。ファイルの場所は、コマンドの語から決まる（command-file.mjs）。
 //  検査の指紋にも入れる（コマンドのファイルが変われば、同じツリーでも結果が変わる。共有の処理 _shared/*.mjs は、指紋を作る側が足す）
-export const SUITE_COMMANDS = ["lint config", "lint spec", "lint refs", "lint entry", "lint entries", "lint coverage", "run cases"];
+export const SUITE_COMMANDS = ["lint config", "lint spec", "lint refs", "lint entry", "lint comments", "lint entries", "lint coverage", "run cases"];
 export const suiteCommandFiles = (toolsDir) => SUITE_COMMANDS.map((c) => commandFile(toolsDir, c.split(" ")));
 
 const MAX_OUTPUT = 8 * 1024 * 1024; //  1 つの検査の出力のうち、覚えておく末尾の量
@@ -303,6 +304,7 @@ export async function runSuite(root, opts, toolsDir, configPath, loaded) {
 		await specLint(label, docsDir);
 		await run(`lint refs${label}`, `node ${tool("lint refs")} --root ${q(unitRoot)} --config ${q(cfgPath)}`);
 		await run(`entry${label}`, `node ${tool("lint entry")} --root ${q(unitRoot)} --config ${q(cfgPath)}`);
+		await run(`comments${label}`, `node ${tool("lint comments")} --root ${q(unitRoot)} --config ${q(cfgPath)}`);
 		//  入口の一覧と契約の突き合わせ。一覧を出すコマンドは利用プロジェクトのものなので、level fast 以上でだけ実行する。
 		//  コマンドでない宣言（未宣言・none・形の誤り）は、lint entries が読むだけで判定できるので、level によらず渡す
 		const entriesCheck = `node ${tool("lint entries")} --root ${q(unitRoot)} --config ${q(cfgPath)}`;

@@ -1,6 +1,6 @@
-//  lint entry・lint coverage・lint entries が共有する処理（単独では実行しない）
+//  lint entry・lint coverage・lint entries・lint comments が共有する処理（単独では実行しない）
 //
-//  3 つのコマンドの引数と設定（harness.config.json）の読み方と、設定の entry（本番の組み立てとテストの入口）の読み方を持つ。
+//  これらのコマンドの引数と設定（harness.config.json）の読み方と、設定の entry（本番の組み立てとテストの入口）の読み方を持つ。
 //  entry は lint entry が検査し（X1・X2）、lint coverage が「本番の組み立てが実行されたか」（V5）を確かめるのにも使う。
 
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -17,16 +17,19 @@ export const posixPath = (p) => p.split(sep).join("/");
 export const tagOf = (mode) => `[lint ${mode}]`;
 
 export function usage(mode, msg) {
-	exitWith(2, ...(msg ? [`${tagOf(mode)} ${msg}`] : []), "usage: harness lint entry|coverage|entries [--root .] [--config <設定ファイル>] [--since <ms>] [--from <入口の一覧のファイル>]");
+	exitWith(2, ...(msg ? [`${tagOf(mode)} ${msg}`] : []), "usage: harness lint entry|coverage|entries|comments [--root .] [--config <設定ファイル>] [--since <ms>] [--from <入口の一覧のファイル>] [--all]");
 }
 
-//  3 つのコマンドの引数を読む。--since は coverage、--from は entries でだけ使える
+//  コマンドの引数を読む。--since は coverage、--from は entries、--all は comments でだけ使える
 function parseArgs(mode, argv) {
 	const usageOf = (msg) => usage(mode, msg);
-	const opts = { mode, root: ".", config: null, since: null, from: null };
+	const opts = { mode, root: ".", config: null, since: null, from: null, all: false };
 	for (let i = 0; i < argv.length; i++) {
 		const a = argv[i];
-		if (a === "--root" || a === "--config" || a === "--since" || a === "--from") {
+		if (a === "--all") {
+			if (mode !== "comments") usageOf("--all は comments でだけ使える");
+			opts.all = true;
+		} else if (a === "--root" || a === "--config" || a === "--since" || a === "--from") {
 			if (argv[i + 1] === undefined) usageOf(`${a} に値が無い`);
 			opts[a.slice(2)] = argv[++i];
 		} else usageOf(`知らない引数: ${a}`);

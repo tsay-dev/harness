@@ -21,8 +21,9 @@ const REGEX_AFTER = new Set(["return", "typeof", "instanceof", "in", "of", "new"
 const ID_START = /[A-Za-z_$\u0080-￿]/;
 const ID_PART = /[\w$\u0080-￿]/;
 
-//  字句の列: { t: "id" | "str" | "tpl" | "num" | "re" | "p", v, line }。tpl の v は、${} を含まなければ中身、含めば null
-export function lex(src) {
+//  字句の列: { t: "id" | "str" | "tpl" | "num" | "re" | "p", v, line }。tpl の v は、${} を含まなければ中身、含めば null。
+//  comments に配列を渡すと、読み飛ばしたコメントを { line, text, kind: "line" | "block" } で足す（text は // や /* */ を除いた中身）
+export function lex(src, comments = null) {
 	const toks = [];
 	const n = src.length;
 	let i = 0;
@@ -60,10 +61,14 @@ export function lex(src) {
 			line++;
 			i++;
 		} else if (ch === " " || ch === "\t" || ch === "\r") i++;
-		else if (ch === "/" && src[i + 1] === "/") while (i < n && src[i] !== "\n") i++;
-		else if (ch === "/" && src[i + 1] === "*") {
+		else if (ch === "/" && src[i + 1] === "/") {
+			const start = i;
+			while (i < n && src[i] !== "\n") i++;
+			comments?.push({ line, text: src.slice(start + 2, i).replace(/\r$/, ""), kind: "line" });
+		} else if (ch === "/" && src[i + 1] === "*") {
 			const end = src.indexOf("*/", i + 2);
 			const stop = end < 0 ? n : end + 2;
+			comments?.push({ line, text: src.slice(i + 2, end < 0 ? n : end), kind: "block" });
 			for (let k = i; k < stop; k++) if (src[k] === "\n") line++;
 			i = stop;
 		} else if (ch === '"' || ch === "'") {
@@ -162,5 +167,12 @@ export function importsOf(src) {
 			out.push({ spec: one ? text(c) : null, line: a.line, how: `${a.v}()` });
 		}
 	}
+	return out;
+}
+
+//  コメントの一覧: [{ line, text, kind }]。文字列・テンプレート・正規表現の中の // や /* は数えない（lint comments が使う。ADR-0084）
+export function commentsOf(src) {
+	const out = [];
+	lex(src, out);
 	return out;
 }
